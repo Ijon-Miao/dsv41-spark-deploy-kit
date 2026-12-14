@@ -1,0 +1,13 @@
+# /etc/systemd/system/dsv41-fabric-routes.service
+[Unit]
+Description=dsv41 TP-ring routes for non-neighbour hops
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dsv41-fabric-routes.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

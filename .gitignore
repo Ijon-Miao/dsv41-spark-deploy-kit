@@ -1,0 +1,34 @@
+# Build artifacts and data — never commit
+*.tar
+*.tar.gz
+*.tgz
+*.tar.xz
+*.whl
+*.safetensors
+*.bin
+*.pt
+*.log
+
+# Model / image / kit directories
+models/
+kit/
+vendor/
+vendor-cache/
+nvcr-pytorch-*/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local secrets and environment
+.env
+*.key
+*.pem
+provider_config.json
+credentials.json
+
+# Editor/OS noise
+.DS_Store
+Thumbs.db

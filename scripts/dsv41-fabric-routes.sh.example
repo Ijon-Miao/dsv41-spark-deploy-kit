@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# /usr/local/sbin/dsv41-fabric-routes.sh
+#
+# Cross-hop routes for a four-node ring: spark1 - spark2 - spark3 - spark4 - spark1.
+# Every cable is its own /24. Spark1 and spark3 are not neighbours, so their traffic
+# goes through a neighbour. Replace the addresses/interfaces with your own.
+set -euo pipefail
+host=$(hostname)
+case "$host" in
+  spark1)   # ring A (192.0.2.1) / ring D (198.18.0.2)
+    ip route replace 198.51.100.0/24 via 192.0.2.2 dev enp1s0f0np0 src 192.0.2.1
+    ip route replace 203.0.113.0/24 via 198.18.0.1 dev enp1s0f1np1 src 192.0.2.1
+    ;;
+  spark2)   # ring A (192.0.2.2) / ring B (198.51.100.1)
+    ip route replace 203.0.113.0/24 via 192.0.2.1 dev enp1s0f0np0 src 192.0.2.2
+    ip route replace 198.18.0.0/24 via 192.0.2.1 dev enp1s0f0np0 src 192.0.2.2
+    ;;
+  spark3)   # ring B (198.51.100.2) / ring C (203.0.113.1)
+    ip route replace 192.0.2.0/24 via 198.51.100.1 dev enp1s0f1np1 src 203.0.113.1
+    ip route replace 198.18.0.0/24 via 203.0.113.2 dev enp1s0f0np0 src 203.0.113.1
+    ;;
+  spark4)   # ring C (203.0.113.2) / ring D (198.18.0.1)
+    ip route replace 198.18.0.0/24 dev enp1s0f1np1 src 198.18.0.1
+    ip route replace 192.0.2.0/24 via 198.18.0.2 dev enp1s0f1np1 src 203.0.113.2
+    ip route replace 198.51.100.0/24 via 198.18.0.2 dev enp1s0f1np1 src 203.0.113.2
+    ;;
+esac

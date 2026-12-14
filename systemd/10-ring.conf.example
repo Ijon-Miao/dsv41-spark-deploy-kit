@@ -1,0 +1,13 @@
+# /etc/systemd/system/dsv41-1017.service.d/10-ring.conf
+#
+# Replace the addresses with your own ring's management addresses.
+# Keep WORKER/WORKER2/WORKER3 in physical ring order.
+[Service]
+# systemd system services do not get HOME; config.sh needs it (set -u).
+Environment=HOME=/root
+# Control plane and NCCL rendezvous stay on static ring addresses, so a changed
+# Wi-Fi DHCP lease cannot break the boot. Wi-Fi is only the NCCL TCP bootstrap.
+Environment=WORKER=root@192.0.2.2
+Environment=WORKER2=root@203.0.113.1
+Environment=WORKER3=root@198.18.0.1
+Environment=MASTER_ADDR=192.0.2.1

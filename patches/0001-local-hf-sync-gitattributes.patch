@@ -1,0 +1,14 @@
+Reference diff for the local-bind worker sync. Line numbers depend on the upstream
+revision; apply by hand if `git apply` does not match.
+
+--- a/scripts/nodes.sh
++++ b/scripts/nodes.sh
+@@ -122,7 +122,8 @@
+     hub='$NFS_VOLUME/hub/models--${MODEL_ID//\//--}'
+     snap='$NFS_VOLUME/$snap_rel'
+     mkdir -p \"\$hub/blobs\" \"\$snap\"
+-    for f in '$src'/*; do
++    for f in '$src'/* '$src'/.gitattributes; do
++      [ -e \"\$f\" ] || continue
+       n=\${f##*/}
+       if [ -d \"\$f\" ]; then

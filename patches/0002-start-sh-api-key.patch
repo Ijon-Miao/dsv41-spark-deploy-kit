@@ -1,0 +1,49 @@
+Reference diff for the API-key changes to start.sh. Apply with
+`scripts/install-api-key.py` when possible: it asserts unique anchors and makes a backup.
+
+--- a/start.sh
++++ b/start.sh
+@@ -69,6 +69,14 @@
+ API_HOST="$HOST"; [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] && API_HOST=127.0.0.1
+ [[ "$API_HOST" != *:* ]] || API_HOST="[$API_HOST]"   # an IPv6 address in a URL needs brackets
+ URL="http://$API_HOST:$PORT"
++
++# dsv41 API key: scripts/gen-api-key.sh (systemd ExecStartPre) writes this start's random SHA-256 key to tmpfs.
++# The engine enforces it through --api-key-file, this script mounts the file into rank 0, and the readiness and
++# smoke checks below send it. A manual ./start.sh reuses the current key, or makes one when the file is absent.
++API_KEY_FILE=/run/dsv41-1017/api-key
++if [[ ! -r "$API_KEY_FILE" ]]; then /root/dsv41-1017/scripts/gen-api-key.sh >/dev/null; fi
++SERVICE_KEY=$(cat "$API_KEY_FILE")
++api_curl() { curl -H "Authorization: Bearer $SERVICE_KEY" "$@"; }
+ running_here()   { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
+ running_worker() { [[ "$(worker "$1" docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
+ all_running() { local i; running_here || return 1; for i in 1 2 3; do running_worker "$i" || return 1; done; }
+@@ -175,8 +183,10 @@
+ [[ -z "$REASONING_EFFORT" ]] || SERVE+=(--reasoning-effort "$REASONING_EFFORT")
+ # drafts off on rank 0 as on the followers (a follower without the drafter refuses a drafted round)
+ [[ "$DRAFTS" == 1 ]] || SERVE+=(--no-drafts)
++SERVE+=(--api-key-file "$API_KEY_FILE" --metrics-open)
+ SERVE+=("$@")
+ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS -v "$HF_CACHE:/hf:ro")
++here+=(-v /run/dsv41-1017:/run/dsv41-1017:ro)
+ [[ "$ENGRAM_PACKED" != 1 ]] || here+=(-v "$(packed_dir_here):/engram-packed:ro")
+ [[ "$RDMA" == 0 ]] || ENV0+=("TF_RDMA_DEVICES=${NODE_HCAS[0]}")
+ for x in "${ENV0[@]}" "${ENGINE_ENV[@]}"; do here+=(-e "$x"); done
+@@ -203,7 +213,7 @@
+   die "$1"
+ }
+ start=$SECONDS
+-until curl -sf --max-time 5 "$URL/v1/models" >/dev/null 2>&1; do
++until api_curl -sf --max-time 5 "$URL/v1/models" >/dev/null 2>&1; do
+   running_here || fail "rank 0 exited (code $(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME")) before it was ready"
+   for i in 1 2 3; do running_worker "$i" || fail "rank $i on $(worker_host "$i") exited before the server was ready"; done
+   (( SECONDS - start < WAIT_TIMEOUT )) || fail "not ready after ${WAIT_TIMEOUT}s (WAIT_TIMEOUT); the ranks are still running"
+@@ -215,7 +225,7 @@
+ # ---------------------------------------------------------------- 5. smoke test
+ step 5 "Smoke test: one chat completion through all 4 ranks"
+ # a pass needs HTTP 200, no error object and the assistant's reply text (curl -w adds the status as the last line)
+-if smoke=$(curl -s --max-time 300 -w '\n%{http_code}' "$URL/v1/chat/completions" -H 'Content-Type: application/json' \
++if smoke=$(api_curl -s --max-time 300 -w '\n%{http_code}' "$URL/v1/chat/completions" -H 'Content-Type: application/json' \
+              -d "{\"model\": \"$SERVED_NAME\", \"max_tokens\": 16, \"temperature\": 0, \"chat_template_kwargs\": {\"enable_thinking\": false}, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with OK.\"}]}" |
+            python3 -c 'import json,sys
+ def no(why): sys.exit(why)
