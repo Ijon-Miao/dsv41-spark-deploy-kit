@@ -16,6 +16,8 @@ container images.
 | Path | What it is |
 |---|---|
 | [`docs/deployment-manual.md`](docs/deployment-manual.md) | End-to-end guide: ring network, weights, image, prepare, start, autostart, API key, troubleshooting |
+| [`docs/1214-nvfp4-variant-a.md`](docs/1214-nvfp4-variant-a.md) | Sanitized guide for 1214 NVFP4 **Variant A** (experts NVFP4 + Engram MXFP4, ~400 GB) |
+| [`docs/1214-nvfp4-variant-b.md`](docs/1214-nvfp4-variant-b.md) | Sanitized guide for 1214 NVFP4 **Variant B** (experts NVFP4 only; Engram kept FP8, ~492 GB) |
 | [`systemd/dsv41-1017.service`](systemd/dsv41-1017.service) | `oneshot` unit that starts all four ranks at boot |
 | [`systemd/10-ring.conf.example`](systemd/10-ring.conf.example) | Drop-in with `HOME` and ring `WORKER`/`MASTER_ADDR` values |
 | [`systemd/20-api-key.conf`](systemd/20-api-key.conf) | Generates the key before start and prints it last in the journal |
@@ -25,6 +27,20 @@ container images.
 | [`scripts/dsv41-fabric-routes.sh.example`](scripts/dsv41-fabric-routes.sh.example) | Route template for the four nodes |
 | [`scripts/verify_api.py`](scripts/verify_api.py) | Health, auth, chat (`391`), multimodal, metrics checks |
 | [`patches/`](patches/) | Notes and reference diffs for the two local changes |
+
+## 1214 NVFP4 variants
+
+Two sanitized documents cover converting `deepseek-ai/DeepSeek-V4.1-Flash-1214` into the
+1017-NVFP4 tensor layout and serving it on the same four-Spark TensorFold TP4 stack:
+
+| Variant | Engram handling | `engram_embed_quant` | Checkpoint size | Guide |
+|---|---|---|---|---|
+| A | FP8 → MXFP4 (lossy, ~105 GB) | `mxfp4` | ~400 GB | [`docs/1214-nvfp4-variant-a.md`](docs/1214-nvfp4-variant-a.md) |
+| B (recommended) | source FP8 kept byte-identical (~203 GB) | `fp8` | ~492 GB | [`docs/1214-nvfp4-variant-b.md`](docs/1214-nvfp4-variant-b.md) |
+
+Both guides use the RFC 5737 / RFC 2544 placeholders below and contain no real hostnames,
+internal addresses, credentials, or personal paths. Model weights and container images are
+not redistributed.
 
 ## Placeholders
 
