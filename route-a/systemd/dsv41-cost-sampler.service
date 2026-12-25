@@ -3,6 +3,7 @@ Description=route-a unit cost telemetry sampler (read-only /metrics + GPU rail, 
 Documentation=file:///root/route-a-1214/README.md
 After=dsv41-route-a.service local-fs.target
 ConditionPathExists=/root/route-a-1214/ops/dsv41-cost-sampler.sh
+OnFailure=dsv41-ops-failure.service
 
 [Service]
 Type=oneshot

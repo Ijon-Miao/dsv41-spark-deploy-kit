@@ -12,6 +12,7 @@
 # NEEDS_OPERATOR. State is persisted atomically in state/recovery.json
 # (previous copy state/recovery.json.bak). Fields: consecutive_failures,
 # consecutive_recovery_failures, actions_last_hour[], last_action_ts,
+# last_heartbeat_epoch/last_heartbeat_at (refreshed on every timer run),
 # maintenance_until, active_lease{...}, next_action_epoch,
 # first_enabled_epoch, observe_until_epoch, auto_heal_mode, observing, ...
 #
@@ -134,6 +135,8 @@ S_LAST_ACTION_KIND=""
 S_LAST_RESTART_EPOCH=0
 S_LAST_ROLLBACK_EPOCH=0
 S_LAST_SUCCESS_EPOCH=0
+S_LAST_HEARTBEAT_EPOCH=0
+S_LAST_HEARTBEAT_AT=""
 S_MAINTENANCE_UNTIL=0
 S_NEXT_ACTION_EPOCH=0
 S_NEEDS_OPERATOR_REASON=""
@@ -374,6 +377,8 @@ values = {
     "S_LEASE_STARTED": ival(lease.get("started_epoch", 0)),
     "S_LEASE_EXPIRES": ival(lease.get("expires_epoch", 0)),
     "S_LEASE_ACTION": str(lease.get("action", "") or ""),
+    "S_LAST_HEARTBEAT_EPOCH": ival(get("last_heartbeat_epoch", 0)),
+    "S_LAST_HEARTBEAT_AT": str(get("last_heartbeat_at", "") or ""),
     "S_STATE_EXISTS": "1" if exists else "0",
     "S_STATE_CORRUPT": "1" if corrupt else "0",
     "S_FIRST_ENABLED_EPOCH": ival(get("first_enabled_epoch", 0)),
@@ -414,7 +419,8 @@ state_save() {
     S_LEASE_PID="$S_LEASE_PID" S_LEASE_STARTED="$S_LEASE_STARTED" S_LEASE_EXPIRES="$S_LEASE_EXPIRES" \
     S_LEASE_ACTION="$S_LEASE_ACTION" S_FIRST_ENABLED_EPOCH="$S_FIRST_ENABLED_EPOCH" \
     S_OBSERVE_UNTIL_EPOCH="$S_OBSERVE_UNTIL_EPOCH" S_AUTO_HEAL_MODE="$S_AUTO_HEAL_MODE" \
-    S_OBSERVING="$S_OBSERVING" \
+    S_OBSERVING="$S_OBSERVING" S_LAST_HEARTBEAT_EPOCH="$S_LAST_HEARTBEAT_EPOCH" \
+    S_LAST_HEARTBEAT_AT="$S_LAST_HEARTBEAT_AT" \
     python3 - "$tmp" "$(date -Is)" "$(date +%s)" <<'PY' || rc=$?
 import json
 import os
@@ -432,12 +438,16 @@ def ival(key, default=0):
         return default
 
 
+now_epoch = int(sys.argv[3])
 actions = []
 for token in env("S_ACTIONS_LAST_HOUR").split():
     try:
-        actions.append(int(token))
+        ts = int(token)
     except Exception:
-        pass
+        continue
+    # Uniformly prune actions_last_hour on every save (keeps only the rolling hour).
+    if now_epoch - ts < 3600:
+        actions.append(ts)
 owner = env("S_LEASE_OWNER")
 lease = {}
 if owner:
@@ -452,7 +462,9 @@ doc = {
     "schema": 1,
     "phase": env("S_PHASE", "UNKNOWN"),
     "updated_at": sys.argv[2],
-    "updated_epoch": int(sys.argv[3]),
+    "updated_epoch": now_epoch,
+    "last_heartbeat_epoch": ival("S_LAST_HEARTBEAT_EPOCH"),
+    "last_heartbeat_at": env("S_LAST_HEARTBEAT_AT"),
     "consecutive_failures": ival("S_CONSECUTIVE_FAILURES"),
     "consecutive_recovery_failures": ival("S_CONSECUTIVE_RECOVERY_FAILURES"),
     "last_failure_reason": env("S_LAST_FAILURE_REASON"),
@@ -738,13 +750,16 @@ do_reset() {
   S_NEEDS_OPERATOR_REASON=""
   S_NEXT_ACTION_EPOCH=0
   S_LAST_ACTION_TS=0
+  S_LAST_ACTION_KIND=""
+  S_LAST_RESTART_EPOCH=0
+  S_LAST_ROLLBACK_EPOCH=0
   clear_lease
   if [[ -f "$MAINTENANCE_FILE" ]]; then
     printf '0\n' >"$MAINTENANCE_FILE" 2>/dev/null || true
   fi
   S_MAINTENANCE_UNTIL=0
   state_save || exit 2
-  record_event "manual" "reset" "operator reset at $now: cleared lease/failures/NEEDS_OPERATOR (actions history kept: ${S_ACTIONS_LAST_HOUR:-none})"
+  record_event "manual" "reset" "operator reset at $now: cleared lease/failures/NEEDS_OPERATOR/action metadata (in-window actions history kept: ${S_ACTIONS_LAST_HOUR:-none})"
   echo "PASS: recovery state reset to HEALTHY (manual)"
   exit 0
 }
@@ -900,11 +915,12 @@ run_timer() {
     S_STATE_EXISTS=0
   fi
 
-  # Record/refresh the AUTO_HEAL observation window (first_enabled_epoch + 24h).
+  # Record/refresh the AUTO_HEAL observation window (first_enabled_epoch + 24h)
+  # and the controller liveness heartbeat on every timer run, even in steady HEALTHY.
   ensure_observe_fields "$now"
-  if (( META_CHANGED )); then
-    state_save || exit 2
-  fi
+  S_LAST_HEARTBEAT_EPOCH="$now"
+  S_LAST_HEARTBEAT_AT="$(date -Is)"
+  state_save || exit 2
 
   # Active lease: another writer is acting; observe only. Expired lease: reclaim.
   if [[ -n "$S_LEASE_OWNER" ]]; then
@@ -1072,7 +1088,7 @@ run_timer() {
       S_NEEDS_OPERATOR_REASON=""
       changed=1
     fi
-    if [[ "$prev_phase" != "HEALTHY" ]]; then
+    if [[ "$S_LAST_SUCCESS_EPOCH" != "$now" ]]; then
       S_LAST_SUCCESS_EPOCH="$now"
       changed=1
     fi

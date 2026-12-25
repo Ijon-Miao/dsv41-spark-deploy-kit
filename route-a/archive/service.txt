@@ -1,0 +1,22 @@
+[Unit]
+Description=DeepSeek-V4.1-Flash-1214 Uncensored + route-a NVMe prompt cache (4x DGX Spark ring)
+Documentation=file:///root/route-a-1214/README.md
+After=network-online.target docker.service nvidia-persistenced.service
+Wants=network-online.target
+Requires=docker.service
+Conflicts=dsv41-flash-uncensored.service dsv41-flash.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+Environment=WAIT_TIMEOUT=600
+ExecStart=/root/route-a-1214/start-switchless.sh
+ExecStop=/root/route-a-1214/stop.sh
+TimeoutStartSec=0
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

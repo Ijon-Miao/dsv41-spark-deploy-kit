@@ -260,7 +260,7 @@ systemd（仓库内模板）：
 
 - `/etc/systemd/system/dsv41-flash.service`；
 - drop-in `10-ring.conf`（必须含 `HOME=/root` 与环网 worker 地址）；
-- drop-in `20-api-key.conf`（每次启动 `gen-api-key.sh` 生成随机 key）；
+- drop-in `20-api-key.conf`（仅当 `/run/dsv41-flash/api-key` 缺失时调用 `gen-api-key.sh` 创建 key；普通重启不轮换、不向 journal 输出 key）；
 - 启动：
 
 ```bash
@@ -353,7 +353,7 @@ curl -s http://127.0.0.1:8888/health
 
 ### 6.2 开机自启（A）
 
-- head 的 `dsv41-flash.service` enabled；`ExecStartPre=gen-api-key.sh` 每次启动生成新的随机 key；
+- head 的 `dsv41-flash.service` enabled；`ExecStartPre` 仅在 `/run/dsv41-flash/api-key` 缺失时调用 `gen-api-key.sh`（普通重启沿用现有 key，不打印 key）；
 - `start.sh` 校验 prepared marker，匹配则跳过 prepare，启动 head 容器并通过 SSH 环网地址拉起三台 worker；
 - worker 无独立 `dsv41-flash.service`，容器 `restart=no`，由 head 服务驱动；四台 `docker.service` 与 `dsv41-fabric-routes.service` enabled；
 - 若 head 早于 worker 启动，`Restart=on-failure` + `RestartSec=60` + `StartLimitIntervalSec=0` 会重试直到四台就绪；

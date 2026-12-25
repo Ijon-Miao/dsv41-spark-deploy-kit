@@ -1,0 +1,8 @@
+#!/bin/sh
+# Verify the mounted route-a engine binaries execute inside the existing image (no service change).
+set -eu
+docker run --rm --entrypoint /bin/bash \
+  -v /root/route-a-1214/engine:/opt/tensorfold:ro \
+  tensorfold-dsv41:native-26ca509cac1c \
+  -c '/opt/tensorfold/native/bin/tensorfold-native --version; /opt/tensorfold/bin/tf-dsv41-lanes --help 2>&1 | head -n 2'
+echo "ENGINE_SMOKE_OK"

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+UP="/tmp/route-a-upload"
+BASE="/root/route-a-1214"
+cp "$UP/verify.txt" "$BASE/scripts/verify-route-a.sh"
+cp "$UP/rollback.txt" "$BASE/rollback.sh"
+cp "$UP/test-save.txt" "$BASE/scripts/test-save.sh"
+cp "$UP/test-replay.txt" "$BASE/scripts/test-replay.sh"
+cp "$UP/README.txt" "$BASE/README.md"
+chmod +x "$BASE/rollback.sh" "$BASE/scripts/verify-route-a.sh" "$BASE/scripts/test-save.sh" "$BASE/scripts/test-replay.sh"
+sh -n "$BASE/rollback.sh"
+sh -n "$BASE/scripts/verify-route-a.sh"
+sh -n "$BASE/scripts/test-save.sh"
+sh -n "$BASE/scripts/test-replay.sh"
+echo "DOCS_INSTALL_OK"

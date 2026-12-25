@@ -39,6 +39,7 @@ import sys
 import time
 import urllib.parse
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 EXIT_PASS = 0
@@ -1200,17 +1201,42 @@ def parse_key_file_text(text: str) -> str:
     return ""
 
 
-PUBLIC_KEY_FILE = "/run/dsv41-flash/api-key"
+KEY_FILE_ROOTS = ("/run/dsv41-flash", "/root/route-a-1214/state/secrets")
+KEY_FILE_MAX_BYTES = 1024 * 1024
+
+
+def validated_key_file(raw: str) -> str:
+    """Resolve --key-file and confine it to the known key directories or the current directory."""
+    text = str(raw or "")
+    if not text or "\x00" in text or "\n" in text or "\r" in text:
+        raise RuntimeError("--key-file path is empty or contains control characters")
+    if ".." in text.replace("\\", "/").split("/"):
+        raise RuntimeError("--key-file must not contain parent-directory traversal")
+    expanded = os.path.expanduser(text)
+    resolved = os.path.realpath(os.path.abspath(expanded))
+    roots = [os.path.realpath(p) for p in KEY_FILE_ROOTS]
+    extra_root = os.environ.get("ROUTE_A_KEY_DIR", "")
+    if extra_root:
+        roots.append(os.path.realpath(extra_root))
+    roots.append(os.path.realpath(os.getcwd()))
+    if not any(resolved == root or resolved.startswith(root + os.sep) for root in roots):
+        raise RuntimeError(
+            "--key-file must be under /run/dsv41-flash, /root/route-a-1214/state/secrets, "
+            "the current directory, or ROUTE_A_KEY_DIR"
+        )
+    if os.path.islink(expanded) or not os.path.isfile(resolved):
+        raise RuntimeError("--key-file must be a regular non-symlink file")
+    if os.path.getsize(resolved) > KEY_FILE_MAX_BYTES:
+        raise RuntimeError("--key-file is larger than 1 MiB")
+    return resolved
 
 
 def read_key(args: argparse.Namespace) -> str:
     """Read the API key without printing it."""
     if args.key_file:
-        if os.path.realpath(args.key_file) != PUBLIC_KEY_FILE:
-            raise RuntimeError(f"--key-file only supports {PUBLIC_KEY_FILE} in this build")
         try:
-            with open(PUBLIC_KEY_FILE, "r", encoding="utf-8", errors="replace") as handle:
-                key = parse_key_file_text(handle.read())
+            key_path = validated_key_file(args.key_file)
+            key = parse_key_file_text(Path(key_path).read_text(encoding="utf-8", errors="replace"))
         except OSError as exc:
             raise RuntimeError(f"cannot read --key-file: {exc.strerror or type(exc).__name__}") from exc
         if not key:

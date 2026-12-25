@@ -5,7 +5,8 @@
 # Builds temporary fixtures under mktemp with PATH mocks for
 # docker/systemctl/ssh/systemd-analyze (never touches live services or keys)
 # and verifies:
-#   * positive fixture -> PASS (exit 0), status JSON written with 12 checks
+#   * positive fixture -> PASS (exit 0), status JSON written with 14 checks
+#   * flushed whitelist chains -> FAIL (exit 2); disabled whitelist checks -> WARN (exit 1)
 #   * missing persistent key backup -> FAIL (exit 2), business files untouched
 #   * wrong manifest hash -> FAIL (exit 2)
 #   * symlinked engram shard -> FAIL (exit 2)
@@ -81,6 +82,13 @@ case "$*" in
     echo "Environment=HOME=/root WAIT_TIMEOUT=3600 WORKER=root@192.0.2.2 WORKER2=root@203.0.113.1 WORKER3=root@198.18.0.1 MASTER_ADDR=192.0.2.1"
     exit 0
     ;;
+  is-active*dsv41-api-whitelist.service*|is-active*dsv41-host-whitelist.service*)
+    if [[ "${MOCK_WHITELIST_INACTIVE:-0}" == "1" ]]; then echo "inactive"; exit 3; fi
+    echo "active"; exit 0
+    ;;
+  is-enabled*dsv41-api-whitelist.service*|is-enabled*dsv41-host-whitelist.service*)
+    echo "enabled"; exit 0
+    ;;
 esac
 exit 0
 MOCK_SYSTEMCTL
@@ -135,7 +143,32 @@ case "$cmd" in
 esac
 exit 0
 MOCK_SSH
-chmod +x "$MOCK/systemctl" "$MOCK/systemd-analyze" "$MOCK/docker" "$MOCK/ssh"
+cat >"$MOCK/iptables" <<'MOCK_IPTABLES'
+#!/usr/bin/env bash
+printf 'iptables %s\n' "$*" >>"$MOCK_CALLS"
+if [[ "${MOCK_IPTABLES_FLUSHED:-0}" == "1" ]]; then
+  case "$*" in
+    -C\ INPUT\ *) exit 1 ;;
+    -S\ DSV41_API|-S\ DSV41_HOST) exit 0 ;;
+  esac
+fi
+case "$*" in
+  -C\ INPUT\ *) exit "${MOCK_IPTABLES_JUMP_RC:-0}" ;;
+  -S\ DSV41_API)
+    printf '%s\n' '-N DSV41_API' '-A DSV41_API -i lo -j ACCEPT' \
+      '-A DSV41_API -s 10.0.0.0/8 -j ACCEPT' '-A DSV41_API -s 192.168.0.0/16 -j ACCEPT' \
+      '-A DSV41_API -j DROP'
+    exit 0 ;;
+  -S\ DSV41_HOST)
+    printf '%s\n' '-N DSV41_HOST' \
+      '-A DSV41_HOST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT' \
+      '-A DSV41_HOST -i lo -j ACCEPT' '-A DSV41_HOST -s 10.0.0.0/8 -j ACCEPT' \
+      '-A DSV41_HOST -s 192.168.0.0/16 -j ACCEPT' '-A DSV41_HOST -j DROP'
+    exit 0 ;;
+esac
+exit 0
+MOCK_IPTABLES
+chmod +x "$MOCK/systemctl" "$MOCK/systemd-analyze" "$MOCK/docker" "$MOCK/ssh" "$MOCK/iptables"
 # Use the python3 shim (when needed) for this test script's own JSON assertions too.
 export PATH="$MOCK:$PATH"
 
@@ -160,7 +193,7 @@ build_fixture() {
   local ring_workers="${1:-ring}"
   rm -rf "$ROOT" "$OLD"
   mkdir -p "$ROOT/engram" "$ROOT/engine/native/bin" "$ROOT/engine/bin" "$ROOT/engine/lib" \
-    "$ROOT/systemd" "$ROOT/scripts" "$STATE/secrets" \
+    "$ROOT/systemd" "$ROOT/scripts" "$ROOT/ops" "$STATE/secrets" \
     "$OLD/systemd" "$OLD/uncensored/scripts" "$WEIGHTS"
 
   printf 'engram-shard-47-data' >"$ROOT/engram/model-00047-of-00048.safetensors"
@@ -170,6 +203,11 @@ build_fixture() {
   printf 'grammar-library' >"$ROOT/engine/lib/libtfgrammar.so"
   printf '[Service]\nEnvironment=SOCKET_IFNAME=enp1s0f0np0\n' >"$ROOT/systemd/dsv41-flash-uncensored.rollback-env.conf"
   printf '[Unit]\nDescription=fixture route-a\n' >"$ROOT/systemd/dsv41-route-a.service"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$ROOT/ops/dsv41-api-whitelist.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$ROOT/ops/dsv41-host-whitelist.sh"
+  chmod +x "$ROOT/ops/dsv41-api-whitelist.sh" "$ROOT/ops/dsv41-host-whitelist.sh"
+  printf '[Unit]\nDescription=fixture api whitelist\n' >"$ROOT/systemd/dsv41-api-whitelist.service"
+  printf '[Unit]\nDescription=fixture host whitelist\n' >"$ROOT/systemd/dsv41-host-whitelist.service"
   if [[ "$ring_workers" == "ring" ]]; then
     printf 'WORKER="root@192.0.2.2"\nWORKER2="root@203.0.113.1"\nWORKER3="root@198.18.0.1"\n' >"$ROOT/scripts/local.sh"
   else
@@ -255,6 +293,11 @@ run_readiness() {
     READINESS_KEY_SECRETS_DIR="${READINESS_KEY_SECRETS_DIR_OVERRIDE:-$STATE/secrets}" \
     READINESS_MANIFEST="${READINESS_MANIFEST_OVERRIDE:-$STATE/deploy-manifest.sha256}" \
     READINESS_MANIFEST_REQUIRED="${READINESS_MANIFEST_REQUIRED_OVERRIDE:-0}" \
+    READINESS_API_WHITELIST_REQUIRED="${READINESS_API_WHITELIST_REQUIRED_OVERRIDE:-1}" \
+    READINESS_HOST_WHITELIST_REQUIRED="${READINESS_HOST_WHITELIST_REQUIRED_OVERRIDE:-1}" \
+    MOCK_IPTABLES_FLUSHED="${MOCK_IPTABLES_FLUSHED:-0}" \
+    MOCK_IPTABLES_JUMP_RC="${MOCK_IPTABLES_JUMP_RC:-0}" \
+    MOCK_WHITELIST_INACTIVE="${MOCK_WHITELIST_INACTIVE:-0}" \
     READINESS_OLD_ROOT="$OLD" \
     READINESS_OLD_UNIT="$OLD/systemd/dsv41-flash-uncensored.service" \
     READINESS_OLD_WEIGHTS="$WEIGHTS" \
@@ -289,6 +332,8 @@ assert_grep "PASS ring-ssh:" "$OUT" "ring-ssh pass"
 assert_grep "PASS manifest:" "$OUT" "manifest pass"
 assert_grep "PASS rollback-dry-run:" "$OUT" "rollback-dry-run pass"
 assert_grep "PASS rto-baseline:" "$OUT" "rto-baseline pass"
+assert_grep "PASS api-whitelist:" "$OUT" "api-whitelist pass"
+assert_grep "PASS host-whitelist:" "$OUT" "host-whitelist pass"
 assert_grep "source=systemd" "$OUT" "ring workers parsed from systemctl show Environment"
 assert_grep "root@192.0.2.2 true" "$CALLS" "ssh reachability checked on ring address"
 assert_not_grep "203.0.113.11" "$CALLS" "legacy management IP never used"
@@ -301,11 +346,11 @@ raw = open(sys.argv[1], encoding="utf-8").read()
 doc = json.loads(raw)
 assert doc["overall"] == "PASS", doc["overall"]
 assert doc["exit_code"] == 0
-assert len(doc["checks"]) == 12, len(doc["checks"])
+assert len(doc["checks"]) == 14, len(doc["checks"])
 assert doc["rto_baseline"]["cold_start_seconds"] == 38.5
 assert sys.argv[2] not in raw
 PY
-  then pass "status JSON valid PASS with 12 checks and no key"; else fail "status JSON invalid"; fi
+  then pass "status JSON valid PASS with 14 checks and no key"; else fail "status JSON invalid"; fi
 else
   fail "readiness-status.json missing"
 fi
@@ -375,6 +420,30 @@ run_readiness MOCK_EMPTY_SYSTEMD_ENV=1
 assert_eq 1 "$RC" "exit code"
 assert_grep "WARN old-local-addresses:" "$OUT" "old local drift WARN when old unit Environment lacks worker entries"
 assert_grep "203.0.113.11" "$OUT" "legacy addresses named"
+
+# --- 7b. flushed whitelist chains -> FAIL(2) ---------------------------------
+CASE="whitelist-flushed"
+build_fixture ring
+MOCK_IPTABLES_FLUSHED=1 run_readiness
+assert_eq 2 "$RC" "exit code"
+assert_grep "FAIL api-whitelist:" "$OUT" "api-whitelist FAIL"
+assert_grep "FAIL host-whitelist:" "$OUT" "host-whitelist FAIL"
+assert_grep "chain DSV41_API missing" "$OUT" "missing API chain named"
+assert_grep "chain DSV41_HOST missing" "$OUT" "missing HOST chain named"
+
+CASE="whitelist-inactive-service"
+build_fixture ring
+MOCK_WHITELIST_INACTIVE=1 run_readiness
+assert_eq 2 "$RC" "exit code"
+assert_grep "dsv41-api-whitelist.service is 'inactive'" "$OUT" "inactive API whitelist service named"
+assert_grep "dsv41-host-whitelist.service is 'inactive'" "$OUT" "inactive HOST whitelist service named"
+
+CASE="whitelist-disabled-opt-out"
+build_fixture ring
+READINESS_API_WHITELIST_REQUIRED_OVERRIDE=0 READINESS_HOST_WHITELIST_REQUIRED_OVERRIDE=0 run_readiness
+assert_eq 1 "$RC" "exit code"
+assert_grep "WARN api-whitelist:" "$OUT" "api-whitelist disabled WARN"
+assert_grep "WARN host-whitelist:" "$OUT" "host-whitelist disabled WARN"
 
 # --- 8. RTO baseline with samples < 3 -> WARN(1) -------------------------------
 CASE="rto-samples-low"

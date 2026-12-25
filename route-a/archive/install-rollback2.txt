@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+UP="/tmp/route-a-12414-switch.txt"
+BASE="/root/route-a-1214"
+cp /tmp/route-a-upload/rollback.txt "$BASE/rollback.sh"
+cp /tmp/route-a-upload/rollback-conf.txt "$BASE/systemd/dsv41-flash-uncensored.rollback-env.conf"
+chmod +x "$BASE/rollback.sh"
+sh -n "$BASE/rollback.sh"
+echo ROLLBACK_INSTALLED

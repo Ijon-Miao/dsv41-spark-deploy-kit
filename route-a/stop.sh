@@ -83,12 +83,55 @@ HERE_CONTAINER=0
 ANY_WORKER_CONTAINER=0
 declare -a THERE_CONTAINER=()
 
+# Shutdown/reboot detection: during system shutdown the workers may already be
+# offline while ExecStop still drains/stops rank0. In that window unreachable
+# workers degrade to WARN and exit 0; manual stop remains fail-closed (exit 1).
+SHUTDOWN_DETECTION="${STOP_SHUTDOWN_MODE:-auto}"
+SHUTDOWN_MODE=0
+SHUTDOWN_UNKNOWN_SPARKS=0
+SHUTDOWN_DEGRADED_WORKERS=0
+
 # Manual-invocation lock and maintenance marker state.
 MANUAL_MODE=0
 LOCK_KIND=""
 LOCK_FILE=""
 STOP_ATTEMPTED=0
 SERVICE_KEY=""
+
+
+# Detect whether this stop runs inside a system shutdown/reboot/reboot-pending.
+# Note: /run/systemd/shutdown exists even while the system is running, so only
+# is-system-running=stopping/offline, a shutdown-target job, or the scheduled
+# shutdown marker file count as evidence. STOP_SHUTDOWN_MODE=0/1 forces it.
+detect_shutdown_mode() {
+  local sys_state="" jobs=""
+
+  case "$SHUTDOWN_DETECTION" in
+    1) SHUTDOWN_MODE=1; return 0 ;;
+    0) SHUTDOWN_MODE=0; return 0 ;;
+    auto|"") ;;
+    *) SHUTDOWN_MODE=0; return 0 ;;
+  esac
+  SHUTDOWN_MODE=0
+  if command -v systemctl >/dev/null 2>&1; then
+    sys_state="$(systemctl is-system-running 2>/dev/null || true)"
+    case "$sys_state" in
+      stopping|offline)
+        SHUTDOWN_MODE=1
+        return 0
+        ;;
+    esac
+    jobs="$(systemctl list-jobs --no-legend --no-pager 2>/dev/null || true)"
+    if printf '%s\n' "$jobs" | grep -qE '(reboot|poweroff|halt|kexec|shutdown)\.target'; then
+      SHUTDOWN_MODE=1
+      return 0
+    fi
+  fi
+  if [[ -f /run/systemd/shutdown/scheduled ]]; then
+    SHUTDOWN_MODE=1
+  fi
+  return 0
+}
 
 # URL host for the loopback API (IPv6 hosts get brackets).
 api_host() {
@@ -248,11 +291,21 @@ collect_worker_container() {
 
   THERE_CONTAINER[index]=0
   if ! worker "$index" true 2>/dev/null; then
-    warn "cannot reach the worker ($(worker_host "$index")) over ssh: rank $index was left alone"
-    UNKNOWN_SPARKS=1
+    if (( SHUTDOWN_MODE )); then
+      SHUTDOWN_UNKNOWN_SPARKS=$((SHUTDOWN_UNKNOWN_SPARKS + 1))
+      warn "shutdown/reboot in progress: worker ($(worker_host "$index")) unreachable over ssh: rank $index left alone (degraded WARN)"
+    else
+      warn "cannot reach the worker ($(worker_host "$index")) over ssh: rank $index was left alone"
+      UNKNOWN_SPARKS=1
+    fi
   elif ! names="$(worker "$index" "docker ps -a --format '{{.Names}}'")"; then
-    warn "cannot list the containers on the worker ($(worker_host "$index")): rank $index was left alone"
-    UNKNOWN_SPARKS=1
+    if (( SHUTDOWN_MODE )); then
+      SHUTDOWN_UNKNOWN_SPARKS=$((SHUTDOWN_UNKNOWN_SPARKS + 1))
+      warn "shutdown/reboot in progress: cannot list containers on worker ($(worker_host "$index")): rank $index left alone (degraded WARN)"
+    else
+      warn "cannot list the containers on the worker ($(worker_host "$index")): rank $index was left alone"
+      UNKNOWN_SPARKS=1
+    fi
   elif grep -qxF -- "$CONTAINER_NAME" <<<"$names"; then
     THERE_CONTAINER[index]=1
     ANY_WORKER_CONTAINER=1
@@ -469,6 +522,11 @@ stop_worker_rank() {
   stop_start="$(date +%s)"
   worker "$index" "docker stop -t $STOP_TIMEOUT '$CONTAINER_NAME' >/dev/null 2>&1" || stop_rc=$?
   if (( stop_rc != 0 )); then
+    if (( SHUTDOWN_MODE )) && ! worker "$index" true 2>/dev/null; then
+      SHUTDOWN_DEGRADED_WORKERS=$((SHUTDOWN_DEGRADED_WORKERS + 1))
+      warn "shutdown/reboot in progress: worker $host unreachable during docker stop; rank $index left to shutdown (degraded WARN)"
+      return 0
+    fi
     warn "docker stop failed for rank $index on $host (exit $stop_rc); leaving $CONTAINER_NAME in place"
     saved_log="$(worker_save_log "$index")" || warn "could not save rank $index's log on $host"
     return 1
@@ -477,6 +535,11 @@ stop_worker_rank() {
   state="$(worker_container_state "$index")"
   read -r status running exit_code <<<"$state" || true
   if [[ "${status:-}" != "exited" || "${running:-}" != "false" ]]; then
+    if (( SHUTDOWN_MODE )) && ! worker "$index" true 2>/dev/null; then
+      SHUTDOWN_DEGRADED_WORKERS=$((SHUTDOWN_DEGRADED_WORKERS + 1))
+      warn "shutdown/reboot in progress: worker $host unreachable after docker stop; rank $index state unknown (degraded WARN)"
+      return 0
+    fi
     warn "rank $index container did not reach exited on $host (state: ${state:-unknown}); not removing it"
     saved_log="$(worker_save_log "$index")" || warn "could not save rank $index's log on $host"
     return 1
@@ -598,6 +661,7 @@ main() {
   local -a worker_pids=()
   local running_here=""
 
+  detect_shutdown_mode
   collect_local_container
   workers="$(configured_workers)"
   worker_count="$(wc -w <<<"$workers")"
@@ -607,6 +671,11 @@ main() {
   done
 
   if (( HERE_CONTAINER == 0 && ANY_WORKER_CONTAINER == 0 )); then
+    if (( SHUTDOWN_MODE && SHUTDOWN_UNKNOWN_SPARKS > 0 )); then
+      log "shutdown/reboot in progress: no local container; ${SHUTDOWN_UNKNOWN_SPARKS} worker(s) unreachable over ssh (degraded WARN); nothing to stop here"
+      printf 'WARN: shutdown/reboot in progress; nothing to stop here (unknown_workers=%s)\n' "$SHUTDOWN_UNKNOWN_SPARKS"
+      exit 0
+    fi
     (( UNKNOWN_SPARKS == 0 )) || die "No container named $CONTAINER_NAME on the Sparks it could check; one it could not check may still run one"
     if (( worker_count <= 1 )); then
       log "No container named $CONTAINER_NAME on either Spark: nothing to stop"
@@ -674,6 +743,11 @@ main() {
   if (( failed != 0 || UNKNOWN_SPARKS != 0 )); then
     printf 'FAIL: %s was not stopped/removed on every Spark (failed=%s unknown=%s)\n' "$CONTAINER_NAME" "$failed" "$UNKNOWN_SPARKS" >&2
     exit 1
+  fi
+  if (( SHUTDOWN_MODE && (SHUTDOWN_UNKNOWN_SPARKS > 0 || SHUTDOWN_DEGRADED_WORKERS > 0) )); then
+    log "Stopped and removed $CONTAINER_NAME $where; shutdown/reboot in progress: unknown_workers=$SHUTDOWN_UNKNOWN_SPARKS degraded_workers=$SHUTDOWN_DEGRADED_WORKERS (degraded WARN)"
+    printf 'WARN: shutdown/reboot in progress; stopped local/known ranks (unknown_workers=%s degraded_workers=%s)\n' "$SHUTDOWN_UNKNOWN_SPARKS" "$SHUTDOWN_DEGRADED_WORKERS"
+    exit 0
   fi
   log "Stopped and removed $CONTAINER_NAME $where; its GPU memory is free again"
   printf 'PASS: stopped and removed %s %s\n' "$CONTAINER_NAME" "$where"

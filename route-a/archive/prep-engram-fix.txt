@@ -1,0 +1,51 @@
+#!/bin/sh
+# Fix rank0/follower Engram directory asymmetry: all ranks now see a dir with only
+# the two Engram table shards (model-00047/48-of-00048.safetensors), so build_key matches.
+set -eu
+BASE="/root/route-a-1214"
+SNAP="/hf/hub/models--local--DeepSeek-V4.1-Flash-1214-Uncensored-NVFP4/snapshots/1214unc1"
+mkdir -p "$BASE/engram"
+ln -sfn "$SNAP/model-00047-of-00048.safetensors" "$BASE/engram/model-00047-of-00048.safetensors"
+ln -sfn "$SNAP/model-00048-of-00048.safetensors" "$BASE/engram/model-00048-of-00048.safetensors"
+
+python3 - <<'PY'
+from pathlib import Path
+
+local = Path("/root/route-a-1214/scripts/local.sh")
+s = local.read_text()
+line = 'ENGRAM_HOST_DIR="/root/route-a-1214/engram"\n'
+if "ENGRAM_HOST_DIR=" not in s:
+    marker = 'ENGINE_BIN_DIR="/root/route-a-1214/engine"\n'
+    assert marker in s
+    s = s.replace(marker, marker + line, 1)
+    local.write_text(s)
+
+start = Path("/root/route-a-1214/start.sh")
+s = start.read_text()
+
+a = '  [[ -n "${PROMPT_DISK_TAG:-}" ]] || die "PROMPT_DISK_TAG is not set (scripts/local.sh)"\n'
+b = a + '  [[ -n "${ENGRAM_HOST_DIR:-}" ]] || die "ENGRAM_HOST_DIR is not set (scripts/local.sh)"\n'
+assert a in s
+s = s.replace(a, b, 1)
+
+a = '  [[ -d "$PROMPT_DISK_HOST_DIR" ]] || die "prompt disk directory missing: $PROMPT_DISK_HOST_DIR"\n'
+b = a + '  [[ -d "$ENGRAM_HOST_DIR" ]] || die "rank0 Engram table directory missing: $ENGRAM_HOST_DIR"\n'
+assert a in s
+s = s.replace(a, b, 1)
+
+a = '    "TF_DS_ENGRAM=$MODEL_ARG"\n'
+b = '    "TF_DS_ENGRAM=/engram"\n'
+assert a in s
+s = s.replace(a, b, 1)
+
+a = '  rank_zero_command+=(-v "$PROMPT_DISK_HOST_DIR:$PROMPT_DISK_DIR:rw")\n'
+b = a + '  rank_zero_command+=(-v "$ENGRAM_HOST_DIR:/engram:ro")\n'
+assert a in s
+s = s.replace(a, b, 1)
+
+start.write_text(s)
+PY
+bash -n "$BASE/start.sh" "$BASE/scripts/local.sh"
+grep -n "ENGRAM" "$BASE/scripts/local.sh" "$BASE/start.sh" | head -20
+ls -la "$BASE/engram"
+echo ENGRAM_FIX_OK

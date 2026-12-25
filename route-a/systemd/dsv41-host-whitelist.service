@@ -1,0 +1,18 @@
+[Unit]
+Description=route-a host services tcp/22,5900,8090,9101 source allow-list (loopback + management + RoCE fabric)
+Documentation=file:///root/route-a-1214/README.md
+After=network-online.target dsv41-api-whitelist.service
+Wants=network-online.target
+ConditionPathExists=/root/route-a-1214/ops/dsv41-host-whitelist.sh
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+ExecStart=/root/route-a-1214/ops/dsv41-host-whitelist.sh apply
+ExecStop=/root/route-a-1214/ops/dsv41-host-whitelist.sh flush
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

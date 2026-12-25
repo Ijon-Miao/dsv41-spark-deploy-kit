@@ -37,6 +37,8 @@ source ./scripts/nodes.sh
 
 readonly DEFAULT_WAIT_TIMEOUT=600
 readonly DEFAULT_WORKER_WAIT_TIMEOUT=300
+readonly DEFAULT_LAUNCH_ATTEMPTS=3
+readonly DEFAULT_LAUNCH_RETRY_DELAY=5
 readonly STEP_COUNT=5
 readonly MIN_AVAILABLE_GIB=100
 readonly READY_POLL_SECONDS=5
@@ -60,6 +62,8 @@ readonly -a RUN_ARGS=(
 
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-$DEFAULT_WAIT_TIMEOUT}"
 WORKER_WAIT_TIMEOUT="${WORKER_WAIT_TIMEOUT:-$DEFAULT_WORKER_WAIT_TIMEOUT}"
+LAUNCH_ATTEMPTS="${LAUNCH_ATTEMPTS:-$DEFAULT_LAUNCH_ATTEMPTS}"
+LAUNCH_RETRY_DELAY="${LAUNCH_RETRY_DELAY:-$DEFAULT_LAUNCH_RETRY_DELAY}"
 MODE="start"
 DRY=0
 API_HOST=""
@@ -80,6 +84,7 @@ KIT=""
 declare -a ENGINE_ENV=()
 declare -a LOCAL_RANKS=()
 declare -a SERVE_EXTRA_ARGS=()
+declare -a LAUNCHED_WORKER_RANKS=()
 
 # Print the header comment block as usage text.
 usage() {
@@ -199,6 +204,8 @@ validate_settings() {
   [[ "${PROMPT_DISK_GIB:-}" =~ ^[1-9][0-9]*$ ]] || die "PROMPT_DISK_GIB is a positive GiB count, not ${PROMPT_DISK_GIB:-}"
   [[ -n "${PROMPT_DISK_TAG:-}" ]] || die "PROMPT_DISK_TAG is not set (scripts/local.sh)"
   [[ -n "${ENGRAM_HOST_DIR:-}" ]] || die "ENGRAM_HOST_DIR is not set (scripts/local.sh)"
+  [[ "$LAUNCH_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || die "LAUNCH_ATTEMPTS is a positive count, not $LAUNCH_ATTEMPTS"
+  [[ "$LAUNCH_RETRY_DELAY" =~ ^[0-9]+$ ]] || die "LAUNCH_RETRY_DELAY is a non-negative count, not $LAUNCH_RETRY_DELAY"
 }
 
 # Set terminal colour variables and print the banner/title.
@@ -488,7 +495,18 @@ launch_worker_rank() {
     return 0
   fi
   log "Rank $rank on $(worker_host "$rank"): $cmd"
-  worker "$rank" "$remote_command" >/dev/null || die "could not start rank $rank on $(worker_host "$rank")"
+  local attempt=0
+  until worker "$rank" "$remote_command" >/dev/null 2>&1; do
+    attempt=$((attempt + 1))
+    if (( attempt >= LAUNCH_ATTEMPTS )); then
+      warn "could not start rank $rank on $(worker_host "$rank") after ${attempt} attempt(s)"
+      cleanup_started_workers
+      die "could not start rank $rank on $(worker_host "$rank")"
+    fi
+    warn "rank $rank launch failed on $(worker_host "$rank") (attempt ${attempt}/${LAUNCH_ATTEMPTS}); retrying in ${LAUNCH_RETRY_DELAY}s"
+    sleep "$LAUNCH_RETRY_DELAY"
+  done
+  LAUNCHED_WORKER_RANKS+=("$rank")
 }
 
 # Build the rank 0 serve command and start it locally.
@@ -549,7 +567,12 @@ launch_rank_zero() {
     exit 0
   fi
   log "Rank 0 here: ${serve_args[*]}"
-  "${rank_zero_command[@]}" >/dev/null
+  if ! "${rank_zero_command[@]}" >/dev/null; then
+    warn "rank 0 docker run failed here; cleaning up started worker containers"
+    cleanup_started_workers
+    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    die "could not start rank 0 here"
+  fi
 }
 
 # Print step 4 heading based on where worker weight files load from.
@@ -680,7 +703,28 @@ advisory_readiness_gate() {
   return 0
 }
 
-# Wait for every worker's SSH to accept connections (a cold boot may start this unit
+# True when the worker's docker daemon answers `docker info`.
+# Args: $1 — worker index.
+worker_docker_ready() {
+  local index="${1:?worker index required}"
+
+  worker "$index" "command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1" 2>/dev/null
+}
+
+# Remove containers started on worker ranks by this failed launch attempt.
+cleanup_started_workers() {
+  local rank
+
+  for rank in "${LAUNCHED_WORKER_RANKS[@]:-}"; do
+    [[ -n "$rank" ]] || continue
+    if ! worker "$rank" "docker rm -f '$CONTAINER_NAME' >/dev/null 2>&1 || true" >/dev/null 2>&1; then
+      warn "cleanup: could not remove $CONTAINER_NAME on rank $rank"
+    fi
+  done
+  LAUNCHED_WORKER_RANKS=()
+}
+
+# Wait for every worker's SSH AND docker daemon (a cold boot may start this unit
 # before the workers finish booting), then let need_workers report configuration errors.
 wait_for_workers() {
   local index deadline
@@ -688,9 +732,9 @@ wait_for_workers() {
   (( DRY )) && return 0
   deadline=$((SECONDS + WORKER_WAIT_TIMEOUT))
   for index in $(worker_ids); do
-    until worker "$index" true 2>/dev/null; do
+    until worker "$index" true 2>/dev/null && worker_docker_ready "$index"; do
       (( SECONDS < deadline )) ||
-        die "worker $index ($(worker_host "$index")) not reachable over SSH within ${WORKER_WAIT_TIMEOUT}s"
+        die "worker $index ($(worker_host "$index")) not reachable over SSH or docker daemon not ready within ${WORKER_WAIT_TIMEOUT}s"
       sleep 2
     done
   done

@@ -47,7 +47,7 @@
 
 ### 1.3 `thinking_budget` 与 `</think>`
 
-- Chat / Responses：顶层 `thinking_budget` 为非负整数（token 预算）；0、缺省或 `null` 回退到服务端 `--thinking-budget`（`config.sh` 默认 `0`，表示不设上限；范围 0–1,048,576，仅正数才传给引擎，`config.sh:251-254`、`start.sh:435-437`）。**负数及超出 i64 的范围值（如 `-99999999999999999999`、`-1e20`、`99999999999999999999`）均返回 400**（`thinking_budget must be a non-negative integer...` / `thinking_budget is out of range`），校验直接读取任意精度十进制文本，不能借回绕或溢出绕过服务端默认上限；请求级预算优先于服务端默认。
+- Chat / Responses：顶层 `thinking_budget` 为非负整数（token 预算）；0、缺省或 `null` 回退到服务端 `--thinking-budget`（`config.sh` 的 `DEFAULT_THINKING_BUDGET`/`MAX_THINKING_BUDGET` 默认 `0` 表示不设上限、范围 0–1,048,576，仅正数才传给引擎；校验在 `config.sh` 的 `THINKING_BUDGET` 段，启动参数拼接见 `start.sh` 的 `--thinking-budget`；可用 `grep -n 'THINKING_BUDGET' config.sh start.sh` 定位）。**负数及超出 i64 的范围值（如 `-99999999999999999999`、`-1e20`、`99999999999999999999`）均返回 400**（`thinking_budget must be a non-negative integer...` / `thinking_budget is out of range`），校验直接读取任意精度十进制文本，不能借回绕或溢出绕过服务端默认上限；请求级预算优先于服务端默认。
 - Anthropic：`thinking: {"type":"enabled","budget_tokens":N}`，且 `N > 0` 且 `N < max_tokens`；否则 400 `thinking.budget_tokens must be positive and less than max_tokens`。
 - **生效条件**：只有服务端加载的聊天模板包含 `</think>` 时预算才生效（`srv.think_close.len > 0` → `request.think_close`/`think_budget`，`chat.zig:207-215`）。运行时真源：`GET /v1/capabilities` 的 `reasoning.thinking_budget_supported`（布尔）。模板不含 `</think>` 时，`thinking_budget` 被**静默忽略**（不会 400，也不影响整数 effort 透传；`thinking_control_test.zig:389-407`）。
 - `--loop-guard`：仅在模板含 `</think>` 时开启；在思考块未关闭时打断短周期循环（`chat.zig:210`；`request.loop_guard`）。它独立于 token 预算，不消耗 `thinking_budget`。
@@ -62,7 +62,7 @@
 | Anthropic 省略 `thinking` 但带 `output_config.effort` | 仍关闭：`reasoning_effort` 被设回 `none`（要生效必须同时开启 `thinking.type=enabled/adaptive`） | 同上 |
 | Anthropic `thinking.type=enabled` + `output_config.effort=33` | 开启 + 整数 33 + `budget_tokens` | `thinking_control_test.zig:319-369` |
 | Anthropic `thinking.type=enabled` 但未传 `output_config.effort` | 开启，effort 走服务端默认 `--reasoning-effort`（route-a = `max`=100） | `chat.zig:167`；`server.effortFor` |
-| Chat / Responses 省略思考字段 | 用服务端 `--thinking` 与 `--reasoning-effort`；route-a 启动参数为 `--thinking --reasoning-effort max`，即**默认开启、effort=100** | `start.sh:429-437`；`chat.zig:163-167` |
+| Chat / Responses 省略思考字段 | 用服务端 `--thinking` 与 `--reasoning-effort`；route-a 启动参数为 `--thinking --reasoning-effort max`，即**默认开启、effort=100** | `start.sh` 的 `--reasoning-effort` 参数拼接（`grep -n 'reasoning-effort' start.sh`）；`server/chat.zig` 的 `prepare`（`grep -n 'enable_thinking' server/chat.zig`） |
 | Chat 请求 `priority: "background"` 或短标题请求（`isTitleRequest`：无 tools、首条 system、总字符 <4096 且含 `title`） | 未显式设置 `chat_template_kwargs.enable_thinking` **且**未显式传 `reasoning_effort`（非 `none`）时默认**关闭思考**；任一显式设置都会开启（`enable_thinking:false` 优先）。带 tools 的请求或普通短 system prompt 不会被误判为标题请求 | `chat.zig:158-165`；`fields.zig:244-255`；`messages.zig:322-338` |
 | Completions 使用 `prompt`（legacy prompt 路径，非 `messages`） | 强制 `thinking=false`（不渲染聊天模板） | `chat.zig:166` |
 | 请求 `reasoning_effort: "none"` | 关闭思考（`enable=false`） | `fields.zig:241-243` |

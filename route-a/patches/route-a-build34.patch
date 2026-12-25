@@ -1,6 +1,15 @@
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/engine_api.zig .probe/route-a/patched/zig/src/core/engine_api.zig
 --- .probe/route-a/patched-base/zig/src/core/engine_api.zig	2026-12-23 15:13:22.000000000 +0800
-+++ .probe/route-a/patched/zig/src/core/engine_api.zig	2026-12-25 01:49:56.768982600 +0800
++++ .probe/route-a/patched/zig/src/core/engine_api.zig	2026-12-25 20:00:52.040557100 +0800
+@@ -85,7 +85,7 @@
+     loop_guard: bool = false,
+ };
+ 
+-pub const Reason = enum { stop, length, cancelled, failed };
++pub const Reason = enum { stop, length, cancelled, failed, prompt_too_long };
+ 
+ /// What a finished reply's rounds did, for its runtime fields and /metrics.
+ pub const Stats = struct {
 @@ -128,6 +128,9 @@
      lanes: u32 = 1,
      /// Prompt plus reply tokens one request may use (0: no limit).
@@ -25,7 +34,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/engine_ap
  pub const SubmitError = error{ Closed, Busy };
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host.zig .probe/route-a/patched/zig/src/core/lane_host.zig
 --- .probe/route-a/patched-base/zig/src/core/lane_host.zig	2026-12-23 15:13:22.000000000 +0800
-+++ .probe/route-a/patched/zig/src/core/lane_host.zig	2026-12-25 15:44:22.968057700 +0800
++++ .probe/route-a/patched/zig/src/core/lane_host.zig	2026-12-25 20:06:47.553575200 +0800
 @@ -41,6 +41,15 @@
      cache: ?*pc.Store = null, // kept prompt states (engine thread only); the backend restores and saves them
      memory: ?api.MemorySource = null, // the backend's memory counts; null: Engine.memory reports none
@@ -177,7 +186,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
          h.gpa.free(job.marks);
          const s = &job.stream;
          const stats: Stats = if (job.started) .{ .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null } else .{};
-@@ -412,6 +482,12 @@
+@@ -412,16 +482,22 @@
          const began = job.began;
          if (h.loneFits(job)) return h.runLone(job, began);
          h.core.addStream(&job.stream) catch |e| {
@@ -190,7 +199,19 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
              if (h.between_failed) |msg| {
                  // a round between this prompt's chunks failed: this job and every admitted one end with its error
                  h.between_failed = null;
-@@ -439,13 +515,37 @@
+-                _ = h.drop(job, msg);
++                _ = h.drop(job, .failed, msg);
+                 h.failAll(msg);
+                 return true;
+             }
+             if (e == error.Cancelled) return h.cancel(job);
+             if (e == error.ContextFull and h.core.activeCount() > 0) return h.requeue(job);
+-            return h.drop(job, h.words(e));
++            return h.drop(job, failReason(e), h.words(e));
+         };
+         h.prefilled(job, began);
+         const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
+@@ -439,22 +515,46 @@
          const r = job.request;
          var reuse: lanes.stream.Reuse = .{};
          job.images = .{ .ctx = @ptrCast(r), .hash = Job.imageKey };
@@ -233,8 +254,28 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
 +            }
 +        }
          job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch {
-             _ = h.drop(job, "the drafter could not start");
+-            _ = h.drop(job, "the drafter could not start");
++            _ = h.drop(job, .failed, "the drafter could not start");
              return false;
+         };
+         // Keep ownership here until Stream.init succeeds. A failed setup drops
+         // the job; drop's true means work was handled, not that setup succeeded.
+         const reply_grammar = if (r.structure) |st| h.constraint(st) catch |e| {
+             job.proposer.deinit();
+-            _ = h.drop(job, if (e == error.OutOfMemory) "out of memory" else "the reply's grammar could not start (xgrammar)");
++            _ = h.drop(job, .failed, if (e == error.OutOfMemory) "out of memory" else "the reply's grammar could not start (xgrammar)");
+             return false;
+         } else null;
+         job.stream = lanes.Stream.init(h.gpa, .{
+@@ -478,7 +578,7 @@
+         }) catch {
+             job.proposer.deinit();
+             if (reply_grammar) |g| g.deinit(h.gpa);
+-            _ = h.drop(job, "out of memory");
++            _ = h.drop(job, .failed, "out of memory");
+             return false;
+         };
+         job.stream.between = .{ .ptr = job, .run = between, .ready = betweenReady };
 @@ -488,9 +588,11 @@
          return true;
      }
@@ -250,7 +291,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
          const n = h.admitted.items.len;
          for (0..n) |offset| {
              const i = (h.fill_next + offset) % n;
-@@ -498,26 +600,153 @@
+@@ -498,24 +600,160 @@
              if (job.prefilled != null) continue;
              h.fill_next = i + 1;
              const first = !job.started;
@@ -267,7 +308,8 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
                  } else if (e == error.ContextFull and h.admitted.items.len > 1) {
                      _ = h.requeue(job);
                  } else {
-                     _ = h.drop(job, h.words(e));
+-                    _ = h.drop(job, h.words(e));
++                    _ = h.drop(job, failReason(e), h.words(e));
                  }
 -                return;
 +                return .none;
@@ -290,7 +332,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
              }
 -            return;
 +            return .advanced;
-+        }
+         }
 +        return .none;
 +    }
 +
@@ -352,14 +394,23 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
 +            n += 1;
 +        }
 +        if (n < 2) return 0;
-+        h.core.fillStreamBatch(streams[0..n]) catch |err| {
-+            if (err == error.NotBatchable) return 0;
++        var prefilled_count: usize = 0;
++        h.core.fillStreamBatch(streams[0..n], &prefilled_count) catch |err| {
 +            const problem = h.fatalProblem();
 +            if (err == error.DiskChannelFatal or err == error.DiskChannelLost or problem != null) {
 +                const msg = if (err == error.DiskChannelFatal or err == error.DiskChannelLost) h.words(err) else (problem orelse h.words(err));
 +                h.failAll(msg);
 +                h.beginFatal(msg);
-+            } else h.failAll(@errorName(err));
++                return 0;
++            }
++            if (prefilled_count > 0) {
++                // The backend batch succeeded and some streams are already live: fail all rather than hand a live
++                // stream back to the single-fill path, which would prefill it a second time.
++                h.failAll(h.words(err));
++                return 0;
++            }
++            // Recoverable batch errors (NotBatchable, ContextFull, NoFreeSlot, Cancelled, ...) leave the backend
++            // rolled back; drainFills continues into fillOne, which applies per-request requeue/drop semantics.
 +            return 0;
 +        };
 +        for (jobs[0..n]) |job| {
@@ -394,24 +445,52 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
 +                if (std.Io.Clock.awake.now(h.io).toNanoseconds() - started >= fill_drain_ns) return;
 +            }
 +            if (h.fillOne() != .completed) return;
-         }
-     }
- 
++        }
++    }
++
 +    /// Whether a fill burst must stop before its next prompt: a sticky fatal state, a close, or a cancel arrived.
 +    fn drainStopped(h: *LaneHost) bool {
 +        if (h.fatalProblem() != null) return true;
 +        h.lock();
 +        defer h.unlock();
 +        return h.closing or h.cancels.items.len > 0;
-+    }
-+
+     }
+ 
      fn filling(h: *const LaneHost) bool {
-         if (!h.core.fills()) return false;
-         for (h.admitted.items) |job| if (job.prefilled == null) return true;
-@@ -615,6 +844,50 @@
+@@ -590,12 +828,13 @@
+         const handed = paused catch |e| {
+             if (!job.prefill_sent) emit(job, .{ .prefilled = 0 });
+             h.remove(job);
+-            h.finish(job, if (e == error.Cancelled) .cancelled else .failed, if (e == error.Cancelled) "" else h.words(e));
++            const reason: Reason = if (e == error.Cancelled) .cancelled else failReason(e);
++            h.finish(job, reason, if (e == error.Cancelled) "" else h.words(e));
+             return true;
+         };
+         if (!job.prefill_sent) h.prefilled(job, began);
+         if (handed) {
+-            h.core.adopt(&job.stream) catch |e| return h.drop(job, @errorName(e));
++            h.core.adopt(&job.stream) catch |e| return h.drop(job, .failed, @errorName(e));
+             h.send(job);
+             return true;
+         }
+@@ -608,13 +847,62 @@
+         return x.text(x.ctx, e) orelse @errorName(e);
+     }
+ 
+-    fn drop(h: *LaneHost, job: *Job, message: []const u8) bool {
++    fn drop(h: *LaneHost, job: *Job, reason: Reason, message: []const u8) bool {
+         h.remove(job);
+         if (job.started and !job.stream.finished) h.core.discard(&job.stream);
+-        h.finish(job, .failed, message);
++        h.finish(job, reason, message);
          return true;
      }
  
++    /// A prompt the backend refused for its context extent is the client's 400 context_length_exceeded, not a failure.
++    fn failReason(e: anyerror) Reason {
++        return if (e == error.PromptTooLong) .prompt_too_long else .failed;
++    }
++
 +    /// The backend's sticky fatal words: its health check first, then the prompt cache's fatal error; null healthy.
 +    /// Backends must classify recoverable errors (OOM, queue backpressure) as non-fatal so only a dead disk channel
 +    /// (or an unrecoverable cache error) reaches this point.
@@ -451,7 +530,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
 +
 +    /// Drops the failing job, fails the other admitted jobs with `message`, then ends the session once.
 +    fn failJobFatal(h: *LaneHost, job: *Job, message: []const u8) void {
-+        _ = h.drop(job, message);
++        _ = h.drop(job, .failed, message);
 +        h.failAll(message);
 +        h.beginFatal(message);
 +    }
@@ -459,7 +538,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
      /// A request whose prompt pass the backend's pool cannot hold while other streams run (error.ContextFull, before
      /// anything of it was placed) goes back to the queue's front and waits until one of them ends, as the Python
      /// lane's window waits, instead of failing, or a second at most (the backend may place it by then). Returns
-@@ -622,7 +895,7 @@
+@@ -622,7 +910,7 @@
      fn requeue(h: *LaneHost, job: *Job) bool {
          h.remove(job);
          h.core.discard(&job.stream);
@@ -468,7 +547,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
          h.gpa.free(job.marks);
          job.marks = &.{};
          if (job.stream.grammar) |g| g.deinit(h.gpa); // the next admission compiles its own
-@@ -674,9 +947,16 @@
+@@ -674,9 +962,16 @@
  
      fn run(h: *LaneHost) void {
          while (true) {
@@ -486,7 +565,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
              h.noteLive();
              h.lock();
              if (h.closing) {
-@@ -694,7 +974,12 @@
+@@ -694,7 +989,12 @@
              }
              h.unlock();
              h.core.step() catch |e| {
@@ -500,7 +579,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
                  continue;
              };
              var i: usize = 0;
-@@ -835,6 +1120,959 @@
+@@ -835,6 +1135,1228 @@
      try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
  }
  
@@ -1457,6 +1536,275 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
 +    stopped = true;
 +}
 +
++/// The greedy tokens `fake.next` yields for `prompt`, as a drafts-disabled LaneHost request emits them.
++fn expectedTokens(gpa: Allocator, prompt: []const u32, max_new: usize) ![]u32 {
++    const out = try gpa.alloc(u32, max_new);
++    errdefer gpa.free(out);
++    var history: std.ArrayList(u32) = .empty;
++    defer history.deinit(gpa);
++    try history.appendSlice(gpa, prompt);
++    for (out) |*slot| {
++        const t = lanes.fake.next(history.items, null, history.items.len);
++        slot.* = t;
++        try history.append(gpa, t);
++    }
++    return out;
++}
++
++test "a short-prompt burst uses prefill_batch once and matches solo tokens" {
++    const gpa = std.testing.allocator;
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(gpa);
++    var target: lanes.fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, target.batchBackend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 8 });
++    try host.start();
++    defer host.stop();
++    var prompts: [8][3]u32 = undefined;
++    for (&prompts, 0..) |*p, i| p.* = .{ @intCast(i + 1), @intCast(i + 2), @intCast(i + 3) };
++    var requests: [8]Request = undefined;
++    for (&requests, &prompts) |*r, *p| r.* = .{ .prompt = p, .max_tokens = 8, .drafts = false };
++    var sinks: [8]TestSink = undefined;
++    for (&sinks) |*s| s.* = .{ .gpa = gpa };
++    defer for (&sinks) |*s| s.deinit();
++    const e = host.engine();
++    for (&requests, 0..) |*r, i| try e.submit(@intCast(i + 1), r, .{ .ctx = &sinks[i], .event = TestSink.event });
++    for (&sinks, &prompts) |*s, *p| {
++        try std.testing.expectEqual(Reason.length, try s.wait());
++        const want = try expectedTokens(gpa, p, 8);
++        defer gpa.free(want);
++        try std.testing.expectEqualSlices(u32, want, s.tokens.items);
++    }
++    try std.testing.expectEqual(@as(usize, 1), target.batch_calls);
++    try std.testing.expectEqual(@as(usize, 8), target.batch_sizes[0]);
++    try std.testing.expectEqual(@as(usize, 8), target.batch_lanes[0]);
++    for (&prompts, 0..) |*p, i| try std.testing.expectEqual(p[0], target.batch_prompts[i]);
++    try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
++}
++
++test "a recoverable batch ContextFull isolates the batch and requeues a refused single fill" {
++    const gpa = std.testing.allocator;
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(gpa);
++    const long = [_]u32{ 3, 1, 4, 1, 5, 9 };
++    const p2 = [_]u32{ 1, 2, 3 };
++    const p3 = [_]u32{ 4, 5, 6, 7, 8 };
++    var target: lanes.fake.Fake = .{
++        .gpa = gpa,
++        .batch_err = error.ContextFull,
++        .batch_err_left = 1,
++        .batch_err_after = 1,
++        .step_err = error.ContextFull,
++        .step_err_left = 1,
++        .step_err_prompt_len = p3.len,
++    };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, target.batchBackend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4 });
++    defer host.stop();
++    const e = host.engine();
++    // loop_guard marks the long request not batch-eligible while leaving its greedy tokens unchanged (think_end < 0).
++    const long_req: Request = .{ .prompt = &long, .max_tokens = 40, .drafts = false, .loop_guard = true };
++    const r2: Request = .{ .prompt = &p2, .max_tokens = 8, .drafts = false };
++    const r3: Request = .{ .prompt = &p3, .max_tokens = 8, .drafts = false };
++    var b_long: TestSink = .{ .gpa = gpa };
++    var b2: TestSink = .{ .gpa = gpa };
++    var b3: TestSink = .{ .gpa = gpa };
++    defer {
++        b_long.deinit();
++        b2.deinit();
++        b3.deinit();
++    }
++    try e.submit(1, &long_req, .{ .ctx = &b_long, .event = TestSink.event });
++    try e.submit(2, &r2, .{ .ctx = &b2, .event = TestSink.event });
++    try e.submit(3, &r3, .{ .ctx = &b3, .event = TestSink.event });
++    try host.start();
++    try std.testing.expectEqual(Reason.length, try b_long.wait());
++    try std.testing.expectEqual(Reason.length, try b2.wait());
++    try std.testing.expectEqual(Reason.length, try b3.wait());
++    const want_long = try expectedTokens(gpa, &long, 40);
++    defer gpa.free(want_long);
++    try std.testing.expectEqualSlices(u32, want_long, b_long.tokens.items);
++    const want2 = try expectedTokens(gpa, &p2, 8);
++    defer gpa.free(want2);
++    try std.testing.expectEqualSlices(u32, want2, b2.tokens.items);
++    const want3 = try expectedTokens(gpa, &p3, 8);
++    defer gpa.free(want3);
++    try std.testing.expectEqualSlices(u32, want3, b3.tokens.items);
++    try std.testing.expectEqual(@as(usize, 1), target.batch_calls);
++    try std.testing.expectEqual(@as(usize, 2), target.batch_sizes[0]);
++    try std.testing.expectEqual(@as(usize, 1), target.batch_started);
++    try std.testing.expectEqual(@as(usize, 0), target.batch_lanes[0]); // every started lane was rolled back
++    try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
++}
++
++test "a NotBatchable batch rolls back started lanes and falls back to single fills" {
++    const gpa = std.testing.allocator;
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(gpa);
++    const p1 = [_]u32{ 1, 2, 3 };
++    const p2 = [_]u32{ 4, 5, 6, 7 };
++    const p3 = [_]u32{ 8, 9, 10, 11, 12 };
++    var target: lanes.fake.Fake = .{ .gpa = gpa, .batch_err = error.NotBatchable, .batch_err_left = 1, .batch_err_after = 2 };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, target.batchBackend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4 });
++    try host.start();
++    defer host.stop();
++    const requests = [_]Request{
++        .{ .prompt = &p1, .max_tokens = 6, .drafts = false },
++        .{ .prompt = &p2, .max_tokens = 6, .drafts = false },
++        .{ .prompt = &p3, .max_tokens = 6, .drafts = false },
++    };
++    const prompts = [_][]const u32{ &p1, &p2, &p3 };
++    var sinks: [3]TestSink = undefined;
++    for (&sinks) |*s| s.* = .{ .gpa = gpa };
++    defer for (&sinks) |*s| s.deinit();
++    const e = host.engine();
++    for (&requests, 0..) |*r, i| try e.submit(@intCast(i + 1), r, .{ .ctx = &sinks[i], .event = TestSink.event });
++    for (&sinks, prompts) |*s, prompt| {
++        try std.testing.expectEqual(Reason.length, try s.wait());
++        const want = try expectedTokens(gpa, prompt, 6);
++        defer gpa.free(want);
++        try std.testing.expectEqualSlices(u32, want, s.tokens.items);
++    }
++    try std.testing.expectEqual(@as(usize, 1), target.batch_calls);
++    try std.testing.expectEqual(@as(usize, 3), target.batch_sizes[0]);
++    try std.testing.expectEqual(@as(usize, 2), target.batch_started);
++    try std.testing.expectEqual(@as(usize, 0), target.batch_lanes[0]); // every started lane was rolled back
++    try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
++}
++
++test "a cancel during a batch cancels only that stream and leaks nothing" {
++    const gpa = std.testing.allocator;
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(gpa);
++    const CancelBatch = struct {
++        engine: Engine = undefined,
++
++        fn hook(ctx: *anyopaque, _: []*lanes.Stream) void {
++            const c: *@This() = @ptrCast(@alignCast(ctx));
++            c.engine.cancel(2);
++        }
++    };
++    var target: lanes.fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var cancel: CancelBatch = .{};
++    target.batch_hook = CancelBatch.hook;
++    target.batch_hook_ctx = &cancel;
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, target.batchBackend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4 });
++    cancel.engine = host.engine();
++    try host.start();
++    defer host.stop();
++    const p1 = [_]u32{ 1, 2, 3 };
++    const p2 = [_]u32{ 4, 5, 6 };
++    const p3 = [_]u32{ 7, 8, 9 };
++    const requests = [_]Request{
++        .{ .prompt = &p1, .max_tokens = 6, .drafts = false },
++        .{ .prompt = &p2, .max_tokens = 6, .drafts = false },
++        .{ .prompt = &p3, .max_tokens = 6, .drafts = false },
++    };
++    var sinks: [3]TestSink = undefined;
++    for (&sinks) |*s| s.* = .{ .gpa = gpa };
++    defer for (&sinks) |*s| s.deinit();
++    const e = host.engine();
++    for (&requests, 0..) |*r, i| try e.submit(@intCast(i + 1), r, .{ .ctx = &sinks[i], .event = TestSink.event });
++    try std.testing.expectEqual(Reason.length, try sinks[0].wait());
++    try std.testing.expectEqual(Reason.cancelled, try sinks[1].wait());
++    try std.testing.expectEqual(Reason.length, try sinks[2].wait());
++    try std.testing.expectEqual(@as(usize, 0), sinks[1].tokens.items.len);
++    for ([_][]const u32{ &p1, &p3 }, [_]usize{ 0, 2 }) |prompt, i| {
++        const want = try expectedTokens(gpa, prompt, 6);
++        defer gpa.free(want);
++        try std.testing.expectEqualSlices(u32, want, sinks[i].tokens.items);
++    }
++    try std.testing.expectEqual(@as(usize, 1), target.batch_calls);
++    try std.testing.expectEqual(@as(usize, 3), target.batch_sizes[0]);
++    try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
++}
++
++test "a close during a batch cancels every admitted stream and joins cleanly" {
++    const gpa = std.testing.allocator;
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(gpa);
++    const CloseBatch = struct {
++        entered: std.atomic.Value(bool) = .init(false),
++        release: std.atomic.Value(bool) = .init(false),
++
++        fn hook(ctx: *anyopaque, _: []*lanes.Stream) void {
++            const c: *@This() = @ptrCast(@alignCast(ctx));
++            c.entered.store(true, .release);
++            while (!c.release.load(.acquire)) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
++        }
++    };
++    const Stopper = struct {
++        host: *LaneHost,
++
++        fn run(s: *@This()) void {
++            s.host.stop();
++        }
++    };
++    var target: lanes.fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var close_hook: CloseBatch = .{};
++    target.batch_hook = CloseBatch.hook;
++    target.batch_hook_ctx = &close_hook;
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, target.batchBackend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4 });
++    const p1 = [_]u32{ 1, 2, 3 };
++    const p2 = [_]u32{ 4, 5, 6 };
++    const r1: Request = .{ .prompt = &p1, .max_tokens = 8, .drafts = false };
++    const r2: Request = .{ .prompt = &p2, .max_tokens = 8, .drafts = false };
++    var b1: TestSink = .{ .gpa = gpa };
++    var b2: TestSink = .{ .gpa = gpa };
++    defer {
++        b1.deinit();
++        b2.deinit();
++    }
++    const e = host.engine();
++    try e.submit(1, &r1, .{ .ctx = &b1, .event = TestSink.event });
++    try e.submit(2, &r2, .{ .ctx = &b2, .event = TestSink.event });
++    try host.start();
++    var entered = false;
++    for (0..2000) |_| {
++        if (close_hook.entered.load(.acquire)) {
++            entered = true;
++            break;
++        }
++        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
++    }
++    var stopper = Stopper{ .host = &host };
++    const t = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, Stopper.run, .{&stopper});
++    var closing = false;
++    for (0..2000) |_| {
++        host.lock();
++        closing = host.closing;
++        host.unlock();
++        if (closing) break;
++        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
++    }
++    close_hook.release.store(true, .release);
++    t.join();
++    try std.testing.expect(entered);
++    try std.testing.expect(closing);
++    try std.testing.expectEqual(Reason.cancelled, try b1.wait());
++    try std.testing.expectEqual(Reason.cancelled, try b2.wait());
++    try std.testing.expectEqual(@as(usize, 1), target.batch_calls);
++    try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
++}
++
  test {
      _ = @import("lane_host_test.zig");
  }
@@ -1510,20 +1858,22 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lane_host
      var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lanes/backend.zig .probe/route-a/patched/zig/src/core/lanes/backend.zig
 --- .probe/route-a/patched-base/zig/src/core/lanes/backend.zig	2026-12-23 15:13:22.000000000 +0800
-+++ .probe/route-a/patched/zig/src/core/lanes/backend.zig	2026-12-25 15:13:01.714547600 +0800
-@@ -52,6 +52,9 @@
++++ .probe/route-a/patched/zig/src/core/lanes/backend.zig	2026-12-25 20:00:51.632949700 +0800
+@@ -52,6 +52,11 @@
          prefill: *const fn (ptr: *anyopaque, s: *Stream) anyerror!void,
          /// One bounded prompt step; true once the first token can be drawn, null for whole-pass backends.
          prefill_step: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!bool = null,
 +        /// Whole-pass prefill of several short streams in one layer-major pass (the backend may reject with NotBatchable
-+        /// before touching any state); sets each stream's first-token handle like prefill_step completing.
++        /// before touching any state); sets each stream's first-token handle like prefill_step completing. Any error
++        /// returned must leave the backend as before the call: every stream the batch started is released, so the host
++        /// can fall back to per-stream fills.
 +        prefill_batch: ?*const fn (ptr: *anyopaque, streams: []*Stream) anyerror!void = null,
          /// Draw the first token from the prompt's last row at `position`; a handle to it.
          first: *const fn (ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64,
          /// Feed one token and queue the draw of the next at `position` (a one-token round); a handle to it.
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lanes/engine.zig .probe/route-a/patched/zig/src/core/lanes/engine.zig
 --- .probe/route-a/patched-base/zig/src/core/lanes/engine.zig	2026-12-23 15:13:22.000000000 +0800
-+++ .probe/route-a/patched/zig/src/core/lanes/engine.zig	2026-12-25 15:13:03.109817700 +0800
++++ .probe/route-a/patched/zig/src/core/lanes/engine.zig	2026-12-25 20:16:17.284951600 +0800
 @@ -22,6 +22,7 @@
  const Outcome = struct { got: []const u32, path: []const u32, cut: ?usize, follow: []const u32 };
  const Result = struct { rows: u32, keep: u32, got: []const u32 };
@@ -1549,7 +1899,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lanes/eng
          e.rule.deinit();
          e.arena.deinit();
      }
-@@ -94,6 +98,66 @@
+@@ -94,6 +98,72 @@
          return e.backend.vtable.prefill_step != null;
      }
  
@@ -1560,7 +1910,12 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lanes/eng
 +
 +    /// Prefill a batch of streams: the backend fills every stream's caches and sets its first-token handle, then the
 +    /// ordinary per-stream first-token path (draw, optional drafts) runs in the same order as single fills.
-+    pub fn fillStreamBatch(e: *Engine, streams: []*Stream) !void {
++    /// `prefilled_count` counts the streams that reached the first-token phase; zero means the backend batch failed
++    /// and rolled back before any state was applied, so the host may fall back to per-stream fills. A non-zero count
++    /// with a later error means the backend batch had already filled the streams (the host must fail the batch, not
++    /// refill streams whose backend fill state is gone).
++    pub fn fillStreamBatch(e: *Engine, streams: []*Stream, prefilled_count: *usize) !void {
++        prefilled_count.* = 0;
 +        if (streams.len == 0) return;
 +        _ = e.arena.reset(.retain_capacity);
 +        for (streams) |s| try trail.event(e, &.{ f("ev", str("add")), f("stream", str(s.id)) });
@@ -1569,6 +1924,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lanes/eng
 +            return err;
 +        };
 +        for (streams) |s| {
++            prefilled_count.* += 1;
 +            e.prefilled(s) catch |err| {
 +                if (err == error.Cancelled) continue;
 +                return err;
@@ -1616,7 +1972,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lanes/eng
      /// One prompt chunk; a completed prompt joins the ordinary lane rounds with the same first-token path.
      pub fn fillStream(e: *Engine, s: *Stream, first: bool) !bool {
          _ = e.arena.reset(.retain_capacity);
-@@ -120,18 +184,23 @@
+@@ -120,18 +190,23 @@
          var feed: Feed = .{ .handle = drawn };
          if (try e.forcedNext(s)) |t| feed = .{ .value = t };
          var asked: ?u32 = null;
@@ -1644,7 +2000,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lanes/eng
          if (e.log != null) {
              const first = if (feed == .handle) value else try e.backend.read(drawn);
              try trail.event(e, &.{ f("ev", str("first")), f("stream", str(s.id)), f("position", int(position)), f("drawn", int(first)), f("token", int(value)) });
-@@ -145,6 +214,11 @@
+@@ -145,6 +220,11 @@
              return;
          }
          try e.live.append(e.gpa, s);
@@ -1656,6 +2012,229 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lanes/eng
      }
  
      /// Take over a stream another driver decoded so far: its cache settled, `pending` and `cache_len` set, no drafts held.
+diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lanes/engine_test.zig .probe/route-a/patched/zig/src/core/lanes/engine_test.zig
+--- .probe/route-a/patched-base/zig/src/core/lanes/engine_test.zig	2026-12-23 15:13:22.000000000 +0800
++++ .probe/route-a/patched/zig/src/core/lanes/engine_test.zig	2026-12-25 20:12:01.859263300 +0800
+@@ -368,3 +368,53 @@
+         try std.testing.expect(s.emitted().len > 4 * s.rounds);
+     }
+ }
++
++test "batch backend: fillStreamBatch fills every stream in one call in order and matches solo tokens" {
++    var cfg = try model();
++    defer cfg.deinit(gpa);
++    var target: fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var clock: fake.FixedClock = .{};
++    var engine = Engine.init(gpa, &cfg, target.batchBackend(), clock.clock());
++    defer engine.deinit();
++    try std.testing.expect(engine.canBatch());
++    try std.testing.expect(engine.fills());
++    const q0 = [_]u32{ 1, 2, 3 };
++    const q1 = [_]u32{ 4, 5, 6 };
++    const q2 = [_]u32{ 7, 8, 9 };
++    const prompts = [_][]const u32{ &q0, &q1, &q2 };
++    var streams: [3]sm.Stream = undefined;
++    var proposers: [3]SuffixLookup = undefined;
++    for (&streams, &proposers, prompts) |*s, *p, prompt| {
++        p.* = try SuffixLookup.init(gpa, .{ .min_match = 4 });
++        s.* = try sm.Stream.init(gpa, .{ .id = "batch", .prompt = prompt, .max_new = 8, .eos = &.{}, .drafts = false, .proposer = p.proposer() });
++    }
++    defer for (&streams, &proposers) |*s, *p| {
++        s.deinit(gpa);
++        p.deinit();
++    };
++    var stream_ptrs: [3]*sm.Stream = undefined;
++    for (&streams, 0..) |*s, i| stream_ptrs[i] = s;
++    var prefilled_count: usize = 99;
++    try engine.fillStreamBatch(&stream_ptrs, &prefilled_count);
++    try std.testing.expectEqual(@as(usize, 3), prefilled_count);
++    try std.testing.expectEqual(@as(usize, 1), target.batch_calls);
++    try std.testing.expectEqual(@as(usize, 3), target.batch_sizes[0]);
++    for (prompts, 0..) |prompt, i| {
++        try std.testing.expectEqual(prompt[0], target.batch_prompts[i]);
++        try std.testing.expectEqual(@as(usize, 1), streams[i].emitted().len);
++        try std.testing.expectEqual(fake.next(prompt, null, prompt.len), streams[i].emitted()[0]);
++    }
++    while (engine.activeCount() > 0) try engine.step();
++    for (prompts, 0..) |prompt, i| {
++        var history: std.ArrayList(u32) = .empty;
++        defer history.deinit(gpa);
++        try history.appendSlice(gpa, prompt);
++        try std.testing.expectEqual(@as(usize, 8), streams[i].emitted().len);
++        for (streams[i].emitted()) |t| {
++            try std.testing.expectEqual(fake.next(history.items, null, history.items.len), t);
++            try history.append(gpa, t);
++        }
++    }
++    try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
++}
+diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lanes/fake.zig .probe/route-a/patched/zig/src/core/lanes/fake.zig
+--- .probe/route-a/patched-base/zig/src/core/lanes/fake.zig	2026-12-23 15:13:22.000000000 +0800
++++ .probe/route-a/patched/zig/src/core/lanes/fake.zig	2026-12-25 20:06:17.186585100 +0800
+@@ -41,6 +41,21 @@
+     prefill_hook_ctx: ?*anyopaque = null,
+     refuse_sampled: bool = false, // prefill refuses a sampled stream with error.SamplingRefused
+     refuse_full: usize = 0, // prefill refuses this many times with error.ContextFull while another lane is live
++    // Batch backend recording and fault injection (batchBackend only).
++    batch_calls: usize = 0,
++    batch_sizes: [32]usize = @splat(0),
++    batch_prompts: [128]u32 = @splat(0), // each batched stream's first prompt token, in batch order
++    batch_prompts_n: usize = 0,
++    batch_lanes: [32]usize = @splat(0), // lane count after each batch call (after its rollback, when it failed)
++    batch_started: usize = 0, // streams a failed batch started before rolling them back
++    batch_hook: ?*const fn (ctx: *anyopaque, streams: []*Stream) void = null,
++    batch_hook_ctx: ?*anyopaque = null,
++    batch_err: ?anyerror = null, // injected prefill_batch error, used while batch_err_left > 0
++    batch_err_left: usize = 0,
++    batch_err_after: usize = 0, // streams started (then rolled back) before the injected error
++    step_err: ?anyerror = null, // injected prefill_step error, used while step_err_left > 0
++    step_err_left: usize = 0,
++    step_err_prompt_len: usize = 0, // only refuse a single fill of this prompt length (0: any)
+ 
+     pub fn deinit(x: *Fake) void {
+         var it = x.lanes.valueIterator();
+@@ -64,9 +79,20 @@
+         return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .prefill_step = prefillStep, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = heldDrafts, .release = release } };
+     }
+ 
++    /// The same target with the whole-batch prefill vtable entry; fills every stream of a batch before its first token.
++    pub fn batchBackend(x: *Fake) be.Backend {
++        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .prefill_step = prefillStep, .prefill_batch = prefillBatch, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = heldDrafts, .release = release } };
++    }
++
+     fn prefillStep(ptr: *anyopaque, s: *Stream) anyerror!bool {
+         const x = self(ptr);
+         if (x.refuse_sampled and s.sampling != null) return error.SamplingRefused;
++        if (x.step_err) |err| {
++            if (x.step_err_left > 0 and (x.step_err_prompt_len == 0 or s.prompt_len == x.step_err_prompt_len)) {
++                x.step_err_left -= 1;
++                return err;
++            }
++        }
+         if (s.isCancelled()) return error.Cancelled;
+         if (x.refuse_full > 0 and x.lanes.count() > 0 and !x.lanes.contains(s)) {
+             x.refuse_full -= 1;
+@@ -140,16 +166,33 @@
+             x.refuse_full -= 1;
+             return error.ContextFull;
+         }
++        _ = try x.laneFor(s);
++        try x.fillPrompt(s);
++    }
++
++    /// A fresh lane for `s`, mimicking startFill's registration without any prompt tokens yet.
++    fn startLane(x: *Fake, s: *Stream) !void {
++        _ = try x.laneFor(s);
++        s.cached = 0;
++    }
++
++    fn laneFor(x: *Fake, s: *Stream) !*Lane {
+         const got = try x.lanes.getOrPut(x.gpa, s);
+         if (got.found_existing) freeLane(x.gpa, got.value_ptr);
+         got.value_ptr.* = .{};
++        return got.value_ptr;
++    }
++
++    /// Fill the prompt into the lane already opened for `s` (the whole prompt, as prefill_step completing does).
++    fn fillPrompt(x: *Fake, s: *Stream) !void {
++        const l = x.lanes.getPtr(s).?;
+         const chunks = if (x.prefill_chunks == 0) 1 else x.prefill_chunks;
+         for (0..chunks) |chunk| {
+             x.prefill_count += 1;
+             if (x.prefill_hook) |hook| hook(x.prefill_hook_ctx.?, s, chunk);
+             if (s.isCancelled()) return error.Cancelled;
+         }
+-        const h = &got.value_ptr.history;
++        const h = &l.history;
+         s.cached = 0;
+         if (s.reuse.saved) |saved| { // the kept state's tokens stand in for the prompt's first `at`
+             const kept: *std.ArrayList(u32) = @ptrCast(@alignCast(saved));
+@@ -162,6 +205,65 @@
+         }
+     }
+ 
++    /// Whole-pass batch prefill: every stream gets its complete prompt history before the engine draws first tokens.
++    /// Any failure (injected or OOM) rolls back every lane the batch started, as the backend contract requires.
++    fn prefillBatch(ptr: *anyopaque, streams: []*Stream) anyerror!void {
++        const x = self(ptr);
++        x.batch_calls += 1;
++        const call = x.batch_calls - 1;
++        if (call < x.batch_sizes.len) x.batch_sizes[call] = streams.len;
++        for (streams) |s| {
++            if (x.batch_prompts_n < x.batch_prompts.len) {
++                x.batch_prompts[x.batch_prompts_n] = if (s.prompt_len > 0) s.prompt()[0] else 0;
++                x.batch_prompts_n += 1;
++            }
++        }
++        if (x.refuse_sampled) {
++            for (streams) |s| {
++                if (s.sampling != null) {
++                    if (call < x.batch_lanes.len) x.batch_lanes[call] = x.lanes.count();
++                    return error.SamplingRefused;
++                }
++            }
++        }
++        if (x.batch_err) |err| {
++            if (x.batch_err_left > 0) {
++                x.batch_started = 0;
++                const after = @min(x.batch_err_after, streams.len);
++                var failure: ?anyerror = null;
++                for (streams[0..after]) |s| {
++                    x.startLane(s) catch |e| {
++                        failure = e;
++                        break;
++                    };
++                    x.batch_started += 1;
++                }
++                for (streams[0..x.batch_started]) |s| x.unregister(s);
++                x.batch_err_left -= 1;
++                if (call < x.batch_lanes.len) x.batch_lanes[call] = x.lanes.count();
++                if (x.batch_hook) |hook| hook(x.batch_hook_ctx.?, streams);
++                return failure orelse err;
++            }
++        }
++        var filled: usize = 0;
++        for (streams) |s| {
++            _ = x.laneFor(s) catch |e| {
++                for (streams[0..filled]) |rollback| x.unregister(rollback);
++                if (call < x.batch_lanes.len) x.batch_lanes[call] = x.lanes.count();
++                return e;
++            };
++            x.fillPrompt(s) catch |e| {
++                x.unregister(s);
++                for (streams[0..filled]) |rollback| x.unregister(rollback);
++                if (call < x.batch_lanes.len) x.batch_lanes[call] = x.lanes.count();
++                return e;
++            };
++            filled += 1;
++        }
++        if (call < x.batch_lanes.len) x.batch_lanes[call] = x.lanes.count();
++        if (x.batch_hook) |hook| hook(x.batch_hook_ctx.?, streams);
++    }
++
+     /// A copy of the stream's cache at `at` tokens (the prompt pass stands there), for core/prompt_cache.zig.
+     pub fn save(x: *Fake, s: *Stream, at: u32) !*anyopaque {
+         const l = x.lane(s);
+@@ -284,13 +386,16 @@
+         }
+     }
+ 
+-    fn release(ptr: *anyopaque, s: *Stream) void {
+-        const x = self(ptr);
++    fn unregister(x: *Fake, s: *Stream) void {
+         if (x.lanes.fetchRemove(s)) |kv| {
+             var l = kv.value;
+             freeLane(x.gpa, &l);
+         }
+     }
++
++    fn release(ptr: *anyopaque, s: *Stream) void {
++        self(ptr).unregister(s);
++    }
+ };
+ 
+ /// Round times from a fixed cost model, so tests decide depth the same way every run.
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/lanes/stream.zig .probe/route-a/patched/zig/src/core/lanes/stream.zig
 --- .probe/route-a/patched-base/zig/src/core/lanes/stream.zig	2026-12-23 15:13:22.000000000 +0800
 +++ .probe/route-a/patched/zig/src/core/lanes/stream.zig	2026-12-23 19:32:31.477356800 +0800
@@ -3233,7 +3812,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/core/prompt_ca
 +}
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41/lanes.zig .probe/route-a/patched/zig/src/families/dsv41/lanes.zig
 --- .probe/route-a/patched-base/zig/src/families/dsv41/lanes.zig	2026-12-23 15:13:22.000000000 +0800
-+++ .probe/route-a/patched/zig/src/families/dsv41/lanes.zig	2026-12-25 15:56:01.864649400 +0800
++++ .probe/route-a/patched/zig/src/families/dsv41/lanes.zig	2026-12-25 20:01:58.928260600 +0800
 @@ -24,6 +24,8 @@
  const sampling = @import("sampling.zig");
  const link = @import("link.zig");
@@ -5838,7 +6417,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
          if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and
              (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
          if (f.start < len) {
-@@ -783,8 +3096,61 @@
+@@ -783,8 +3096,67 @@
          return true;
      }
  
@@ -5860,15 +6439,19 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
 +        }
 +        var items: [model.batch_max]model.BatchPrompt = undefined;
 +        var started: usize = 0;
-+        errdefer for (items[0..started]) |it| if (self.fills[it.slot]) |*f| {
-+            f.deinit(self.gpa);
-+            self.fills[it.slot] = null;
-+        };
++        // Every stream this batch starts is released on any later error (including a NotBatchable from fillBatchShort
++        // or an error drawing the first token) so the host's single-fill fallback starts from a clean lane.
++        errdefer {
++            for (streams[0..started]) |s| releaseFn(self, s);
++            self.filling_slot = null;
++            self.m.joinAhead();
++            self.m.fill_seq = &.{};
++        }
 +        for (streams, 0..) |s, i| {
 +            try self.startFill(s);
++            started += 1;
 +            const lane = self.streams.get(s).?;
 +            items[i] = .{ .slot = lane.slot, .base = lane.base, .seq = self.seqs[lane.slot].items };
-+            started += 1;
 +        }
 +        if (try self.begin(.fill_batch)) {
 +            try self.wire.int(self.gpa, u32, @intCast(streams.len));
@@ -5878,20 +6461,22 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
 +        const out_logits = try self.gpa.alloc(f32, streams.len * self.m.vocab);
 +        defer self.gpa.free(out_logits);
 +        const batch_res = self.m.fillBatchShort(items[0..streams.len], out_logits);
-+        for (items[0..started]) |it| {
-+            if (self.fills[it.slot]) |*f| {
-+                f.deinit(self.gpa);
-+                self.fills[it.slot] = null;
-+            }
-+        }
 +        self.filling_slot = null;
 +        self.m.joinAhead();
-+        try batch_res;
-+        for (streams, 0..) |s, i| {
-+            const logits = out_logits[i * self.m.vocab ..][0..self.m.vocab];
-+            const token = try draw(logits, @intCast(s.prompt_len), s.sampling);
-+            self.streams.getPtr(s).?.first = self.take(token);
-+        }
++        self.m.fill_seq = &.{};
++        if (batch_res) |_| {
++            for (items[0..started]) |it| {
++                if (self.fills[it.slot]) |*f| {
++                    f.deinit(self.gpa);
++                    self.fills[it.slot] = null;
++                }
++            }
++            for (streams, 0..) |s, i| {
++                const logits = out_logits[i * self.m.vocab ..][0..self.m.vocab];
++                const token = try draw(logits, @intCast(s.prompt_len), s.sampling);
++                self.streams.getPtr(s).?.first = self.take(token);
++            }
++        } else |err| return err;
 +    }
 +
      fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
@@ -5900,7 +6485,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
          const l = self.streams.getPtr(s) orelse return error.UnknownStream;
          if (position != s.prompt_len) return error.PositionMismatch;
          return l.first;
-@@ -794,6 +3160,7 @@
+@@ -794,6 +3166,7 @@
      /// with the other tokens at -inf, at the same keyed position.
      fn firstMaskedFn(ptr: *anyopaque, s: *lanes.Stream, position: u64, mask: []const u32) anyerror!u64 {
          const self = of(ptr);
@@ -5908,7 +6493,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
          _ = self.streams.getPtr(s) orelse return error.UnknownStream;
          if (position != s.prompt_len) return error.PositionMismatch;
          if (self.first_of != s) return error.NoPromptRow;
-@@ -803,6 +3170,7 @@
+@@ -803,6 +3176,7 @@
      /// The held drafts as host tokens in window order (a grammar walks them): draft holds them when its pass ends.
      fn heldFn(ptr: *anyopaque, s: *lanes.Stream, out: []u32) anyerror!void {
          const self = of(ptr);
@@ -5916,7 +6501,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
          const l = self.streams.getPtr(s) orelse return error.UnknownStream;
          if (out.len > l.nheld) return error.HeldMismatch;
          @memcpy(out, l.held[0..out.len]);
-@@ -815,12 +3183,15 @@
+@@ -815,12 +3189,15 @@
      }
  
      fn queueFn(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
@@ -5933,7 +6518,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
          if (handle >= self.next or self.next - handle > ring) return error.NoSuchToken;
          return self.drawn[handle % ring];
      }
-@@ -829,6 +3200,9 @@
+@@ -829,6 +3206,9 @@
      /// row drawn at its keyed position.
      fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
          const self = of(ptr);
@@ -5943,7 +6528,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
          const m = self.m;
          const gpa = self.gpa;
          if (windows.len > max_streams) return error.WindowTooWide;
-@@ -926,7 +3300,8 @@
+@@ -926,7 +3306,8 @@
  
      /// The caches are positional: the next window starts at the stream's new length and writes over the rows past it.
      fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
@@ -5953,7 +6538,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
          for (windows, paths) |_, path| {
              if (path.len == 0) return error.EmptyPath;
              for (path, 0..) |r, i| if (r != i) return error.TreesNotBuilt;
-@@ -936,6 +3311,9 @@
+@@ -936,6 +3317,9 @@
      /// One drafter pass for every stream asked: its pending token at its new length, `depth` drafts held.
      fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
          const self = of(ptr);
@@ -5963,7 +6548,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
          const m = self.m;
          const gpa = self.gpa;
          if (m.dr == null) return error.NoDraftHead;
-@@ -996,6 +3374,7 @@
+@@ -996,6 +3380,7 @@
      /// the earlier drafts survived, and the prefix survivals' sum is the expected kept drafts; draft.chooseK).
      fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
          const self = of(ptr);
@@ -5971,7 +6556,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
          const l = self.streams.getPtr(s) orelse return false;
          if (out.len > l.nheld) return false;
          if (self.fix_k) |k| {
-@@ -1014,10 +3393,17 @@
+@@ -1014,10 +3399,17 @@
      }
  
      /// Whether a kept state still restores for a prompt of `len` tokens: live, not stale, a chunk end before the
@@ -5992,7 +6577,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
      }
  
      /// The first extent that fits around the live streams and the kept states. Kept states give their room oldest
-@@ -1044,6 +3430,11 @@
+@@ -1044,6 +3436,11 @@
                  try kept.append(gpa, .{ sn.base, sn.at, sn.end });
                  try rows.append(gpa, .{ sn.base, sn.base + sn.at });
              };
@@ -6004,7 +6589,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
              const got = try placeSoft(gpa, live, kept.items, size, self.m.pool_cap);
              if (held and self.patient(source.?)) {
                  const b = got orelse return error.ContextFull;
-@@ -1084,48 +3475,2092 @@
+@@ -1084,48 +3481,2092 @@
      }
  
      /// The live state at `at` (the pass stands at that chunk end): the slot's own part copied, the extent's rows kept.
@@ -8109,7 +8694,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
              if (self.fills[slot]) |*f| {
                  if (self.filling_slot == slot) {
                      self.m.joinAhead();
-@@ -1135,18 +5570,748 @@
+@@ -1135,18 +5576,748 @@
                  self.fills[slot] = null;
              }
              if (self.filling_slot == slot) self.filling_slot = null;
@@ -8228,7 +8813,8 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
 +                self.requestRemoteFatal(1);
 +                return;
 +            }
-+        }
+         }
+-        self.idleRdma() catch |err| std.debug.panic("RDMA idle transition failed: {s}", .{@errorName(err)});
 +    }
 +
 +    fn nextExpectedDeadline(self: *Lanes) ?u64 {
@@ -8543,20 +9129,19 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
 +        if (self.lookup_scratch.len > 0) {
 +            self.gpa.free(self.lookup_scratch);
 +            self.lookup_scratch = &.{};
-         }
--        self.idleRdma() catch |err| std.debug.panic("RDMA idle transition failed: {s}", .{@errorName(err)});
-     }
- };
- 
++        }
++    }
++};
++
 +const ImageLookup = struct {
 +    ctx: ?*const anyopaque,
 +    hash: *const fn (ctx: ?*const anyopaque, at: u32) u64,
 +
 +    pub fn key(self: ImageLookup, at: u32) u64 {
 +        return self.hash(self.ctx, at);
-+    }
-+};
-+
+     }
+ };
+ 
 +/// Whether every follower bit in `total` reported status 0.
 +fn allZeroMask(results: *const [max_followers]u8, total: u32) bool {
 +    var i: usize = 0;
@@ -8861,7 +9446,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
          else => false,
      };
  }
-@@ -1180,6 +6345,738 @@
+@@ -1180,6 +6351,738 @@
  /// A follower's verify times with Model.prof (a profile on ranks 1-3: rounds, issue and wall ns summed).
  pub var follow_prof: struct { rounds: u64 = 0, enqueue: u64 = 0, forward: u64 = 0 } = .{};
  
@@ -9600,7 +10185,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
  /// Rank 1 (each of ranks 1-3 on the four-node split): the primitives rank 0 sends, run in order until it says done.
  pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
      const peer = m.peer();
-@@ -1193,18 +7090,61 @@
+@@ -1193,18 +7096,61 @@
      var step: u64 = 0;
      var rdma_idle = false;
      var slot: usize = 0;
@@ -9667,7 +10252,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
          const kind: Kind = switch (try r.int(u8)) {
              1 => .fill_begin,
              2 => .fill_chunk,
-@@ -1217,13 +7157,30 @@
+@@ -1217,13 +7163,30 @@
              9 => .done,
              10 => .fill_resume,
              11 => .rdma_idle,
@@ -9699,7 +10284,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
          step += 1;
          // a chunk's read-ahead of the next is done before anything but that chunk (a prompt's ids may change)
          if (kind != .fill_chunk and kind != .snap_save and kind != .snap_restore and kind != .fill_images) {
-@@ -1235,8 +7192,10 @@
+@@ -1235,8 +7198,10 @@
                  slot = try r.int(u32);
                  const base = try r.int(u64);
                  if (slot >= max_streams) return error.BadSlot;
@@ -9710,7 +10295,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
                  m.fillBegin(slot, @intCast(base)) catch |err| refused(err);
                  m.fill_seq = seqs[slot].items;
              },
-@@ -1244,6 +7203,8 @@
+@@ -1244,6 +7209,8 @@
                  slot = try r.int(u32);
                  const base = try r.int(u64);
                  if (slot >= max_streams) return error.BadSlot;
@@ -9719,7 +10304,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
                  img_rows.clearRetainingCapacity();
                  m.fillBegin(slot, @intCast(base)) catch |err| refused(err);
                  m.fill_seq = seqs[slot].items;
-@@ -1258,6 +7219,17 @@
+@@ -1258,6 +7225,17 @@
                  if (m.fill_seq.len == 0) m.fill_seq = seqs[slot].items;
                  _ = m.fillChunk(seqs[slot].items[0 .. start + n], start, n, replay) catch |err| refused(err);
              },
@@ -9737,7 +10322,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
              .verify => {
                  const nw = try r.int(u32);
                  if (nw == 0 or nw > max_streams) return error.BadFrame;
-@@ -1318,13 +7290,92 @@
+@@ -1318,13 +7296,92 @@
                  const id = try r.int(u64);
                  const s: usize = try r.int(u32);
                  if (s >= max_streams) return error.BadSlot;
@@ -9833,7 +10418,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
              },
              .snap_restore => {
                  const id = try r.int(u64);
-@@ -1333,30 +7384,160 @@
+@@ -1333,30 +7390,160 @@
                  const from: usize = @intCast(try r.int(u64));
                  const to: usize = @intCast(try r.int(u64));
                  const at: usize = @intCast(try r.int(u64));
@@ -10001,7 +10586,31 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
      var out: [3]f64 = undefined;
      survivals(&.{ 0.0, 0.0, 2.0 }, &out);
      try std.testing.expectApproxEqAbs(@as(f64, 0.5), out[0], 1e-12);
-@@ -1520,3 +7701,2908 @@
+@@ -1390,6 +7577,23 @@
+     try std.testing.expectError(error.ShortFrame, r.int(u8));
+ }
+ 
++test "a fill_batch frame lists its count and slot ids in order" {
++    const gpa = std.testing.allocator;
++    var w: Wire = .{};
++    defer w.deinit(gpa);
++    try w.begin(gpa, .fill_batch, 11);
++    try w.int(gpa, u32, 3);
++    for ([_]u32{ 2, 0, 5 }) |s| try w.int(gpa, u32, s);
++    var r: Reader = .{ .b = w.buf.items };
++    try std.testing.expectEqual(@as(u8, @backingInt(Kind.fill_batch)), try r.int(u8));
++    try std.testing.expectEqual(@as(u64, 11), try r.int(u64));
++    try std.testing.expectEqual(@as(u32, 3), try r.int(u32));
++    var slots: [3]u32 = undefined;
++    for (&slots) |*s| s.* = try r.int(u32);
++    try std.testing.expectEqualSlices(u32, &.{ 2, 0, 5 }, &slots);
++    try std.testing.expectEqual(w.buf.items.len, r.at);
++}
++
+ test "a round's rows: each window at its positions, its ids written over the rejected rows" {
+     const gpa = std.testing.allocator;
+     var seqs: [max_streams]std.ArrayList(i32) = @splat(.empty);
+@@ -1520,3 +7724,2908 @@
      with.masks = bits[0 .. 2 * words];
      try std.testing.expect(!masksFit(with, words));
  }
@@ -10040,7 +10649,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
 +        .root_is_dir = true,
 +        .fs_avail_bytes = 1 << 40,
 +        .local_nvme = true,
-+        .nvme_disk_bytes = 4_096_805_658_624, // 4d03/5cde Samsung 4 TB whole disk
++        .nvme_disk_bytes = 4_096_805_658_624, // spark1/spark4 Samsung 4 TB whole disk
 +    };
 +    // the Spark reference facts pass the largest allowed quota
 +    try validateDiskPlacement(base, 200 << 30);
@@ -10137,7 +10746,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
 +    try std.testing.expect(devnameFromUevent("MAJOR=1\nMINOR=2\n") == null);
 +    try std.testing.expect(devnameFromUevent("DEVNAME=\n") == null);
 +    try std.testing.expect(devnameFromUevent("XDEVNAME=nvme0n1\n") == null);
-+    try std.testing.expectEqual(@as(u64, 4_096_805_658_624), nvmeDiskBytesFromSize("8001573552\n").?); // 4d03/5cde disk
++    try std.testing.expectEqual(@as(u64, 4_096_805_658_624), nvmeDiskBytesFromSize("8001573552\n").?); // spark1/spark4 disk
 +    try std.testing.expectEqual(@as(u64, 6144), nvmeDiskBytesFromSize(" \t12\r\n").?);
 +    try std.testing.expectEqual(@as(u64, 0), nvmeDiskBytesFromSize("0").?);
 +    try std.testing.expect(nvmeDiskBytesFromSize("") == null);
@@ -10166,7 +10775,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/families/dsv41
 +    try std.testing.expect(pf.local_nvme == null);
 +}
 +
-+// Opt-in real-hardware check (a no-op in the hermetic suite): run in the 4d03 scratch container with the host NVMe
++// Opt-in real-hardware check (a no-op in the hermetic suite): run in the spark1 scratch container with the host NVMe
 +// root bind-mounted read-only and TF_TEST_REAL_PLACEMENT_DIR pointing at that mount, e.g.
 +//   -v /root:/hostroot:ro and TF_TEST_REAL_PLACEMENT_DIR=/hostroot
 +test "opt-in real host placement probe on a host NVMe directory" {
@@ -19277,8 +19886,8 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/native/cuda.zi
      var target: lanes.fake.Fake = .{ .gpa = gpa };
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/admission.zig .probe/route-a/patched/zig/src/server/admission.zig
 --- .probe/route-a/patched-base/zig/src/server/admission.zig	1970-01-01 08:00:00.000000000 +0800
-+++ .probe/route-a/patched/zig/src/server/admission.zig	2026-12-24 22:40:00.768746200 +0800
-@@ -0,0 +1,128 @@
++++ .probe/route-a/patched/zig/src/server/admission.zig	2026-12-25 20:05:04.503129500 +0800
+@@ -0,0 +1,185 @@
 +//! Shared context-pool admission arithmetic, matching the engine's own placement:
 +//! families/dsv41/lanes.zig:startFill computes `size = alignForward(len + max_new + round_rows + 2, chunk_rows)`
 +//! with chunk_rows = 2048 (families/dsv41/model.zig:41) and round_rows = 48 in the four-node lane
@@ -19299,11 +19908,36 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/admissi
 +    return std.math.add(u64, n, alignment - rem) catch std.math.maxInt(u64);
 +}
 +
-+/// Reply tokens that fit beside `prompt_tokens`: max(0, alignForward(window, alignment) - prompt_tokens - overhead).
++/// Down to the largest multiple of `alignment` not past `window` (alignment 0/1: unchanged).
++/// The engine admits an extent when alignForward(extent, alignment) <= context, so the largest admissible extent
++/// is this floor, which is why the reply budget must floor rather than ceil the window.
++pub fn alignedCap(window: u64, alignment: u64) u64 {
++    if (alignment <= 1) return window;
++    return window - window % alignment;
++}
++
++/// Reply tokens that fit beside `prompt_tokens`: max(0, alignedCap(window, alignment) - prompt_tokens - overhead).
 +pub fn fit(window: u64, alignment: u64, overhead: u64, prompt_tokens: u64) u64 {
-+    const cap = alignForward(window, alignment);
++    const cap = alignedCap(window, alignment);
 +    const used = std.math.add(u64, prompt_tokens, overhead) catch return 0;
 +    return if (cap > used) cap - used else 0;
++}
++
++/// Room for reply tokens on Chat/Responses: the engine's aligned placement formula once the window reaches one
++/// chunk; sub-chunk windows keep the historical window-only rule (tests and tiny windows).
++pub fn chatRoom(window: u64, prompt_tokens: u64) u64 {
++    if (window >= align_tokens) return fit(window, align_tokens, reserve_tokens, prompt_tokens);
++    return if (window > prompt_tokens) window - prompt_tokens else 0;
++}
++
++/// Largest prompt that leaves `max_new` reply tokens under `chatRoom`, for client-facing hints.
++pub fn chatPromptMax(window: u64, max_new: u64) u64 {
++    if (window >= align_tokens) {
++        const cap = alignedCap(window, align_tokens);
++        const used = std.math.add(u64, max_new, reserve_tokens) catch return 0;
++        return if (cap > used) cap - used else 0;
++    }
++    return if (window > max_new) window - max_new else 0;
 +}
 +
 +/// One stream's extent in the shared pool: alignForward(prompt_tokens + max_new + overhead, alignment).
@@ -19342,7 +19976,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/admissi
 +    const recommended = @min(default_max_tokens, budget);
 +    const ext = extent(prompt_tokens, recommended, reserve_tokens, align_tokens);
 +    return .{
-+        .aligned_cap = alignForward(window, align_tokens),
++        .aligned_cap = alignedCap(window, align_tokens),
 +        .reply_budget_tokens = budget,
 +        .recommended_max_tokens = recommended,
 +        .extent_tokens = ext,
@@ -19407,9 +20041,41 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/admissi
 +    try t.expectEqual(@as(u32, 0), streams(0, 100, 4));
 +    try t.expectEqual(@as(u32, 4), streams(100, 0, 4));
 +}
++
++test "chat admission matches the engine's aligned placement at the window edge" {
++    const t = std.testing;
++    const window: u64 = 1048576;
++    // floor of the window is the largest admissible extent; for route-a the window is already 2048-aligned
++    try t.expectEqual(@as(u64, 2048), alignedCap(3000, align_tokens));
++    try t.expectEqual(@as(u64, 4096), alignForward(3000, align_tokens));
++    try t.expectEqual(@as(u64, 1048576), alignedCap(window, align_tokens));
++    try t.expectEqual(@as(u64, 1993), fit(3000, align_tokens, reserve_tokens, 5));
++    try t.expectEqual(@as(u64, 2048), preflight(3000, 8192, 4, 1024, 5).aligned_cap);
++
++    // route-a boundaries: 1,015,758 leaves exactly the 32,768 default; one more token clamps to 32,767
++    try t.expectEqual(@as(u64, 32768), chatRoom(window, 1015758));
++    try t.expectEqual(@as(u64, 32767), chatRoom(window, 1015759));
++    try t.expectEqual(@as(u64, 1), chatRoom(window, 1048525));
++    try t.expectEqual(@as(u64, 0), chatRoom(window, 1048526));
++    try t.expectEqual(@as(u64, 1048521), chatRoom(window, 5));
++    try t.expectEqual(@as(u64, 1015758), chatPromptMax(window, 32768));
++    try t.expectEqual(@as(u64, 1015759), chatPromptMax(window, 32767));
++
++    // one-chunk window: prompt 1,970 leaves 28 reply tokens
++    try t.expectEqual(@as(u64, 28), chatRoom(2048, 1970));
++    try t.expectEqual(@as(u64, 0), chatRoom(2048, 1998));
++    try t.expectEqual(@as(u64, 1970), chatPromptMax(2048, 28));
++    try t.expectEqual(@as(u64, 0), chatPromptMax(2048, 1998));
++
++    // sub-chunk windows keep the historical window-only rule
++    try t.expectEqual(@as(u64, 2), chatRoom(8, 6));
++    try t.expectEqual(@as(u64, 0), chatRoom(8, 8));
++    try t.expectEqual(@as(u64, 6), chatPromptMax(8, 2));
++    try t.expectEqual(@as(u64, 0), chatPromptMax(8, 8));
++}
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/anthropic.zig .probe/route-a/patched/zig/src/server/anthropic.zig
 --- .probe/route-a/patched-base/zig/src/server/anthropic.zig	2026-12-23 15:13:22.000000000 +0800
-+++ .probe/route-a/patched/zig/src/server/anthropic.zig	2026-12-24 22:42:48.285048000 +0800
++++ .probe/route-a/patched/zig/src/server/anthropic.zig	2026-12-25 20:01:32.706275600 +0800
 @@ -10,6 +10,7 @@
  const routes = @import("routes.zig");
  const sse = @import("sse.zig");
@@ -19418,16 +20084,31 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/anthrop
  const ids = @import("ids.zig");
  const auth = @import("auth.zig");
  const translate = @import("anthropic_translate.zig").translate;
-@@ -52,7 +53,7 @@
+@@ -46,16 +47,20 @@
+     routes.sendValue(conn, a, status, errorValue(a, message, status) catch return);
+ }
+ 
+-/// Rendered like the chat route renders, without generating: the prompt's token count.
++/// Rendered like the chat route renders, without generating: the prompt's token count. Images and video parts go
++/// through the same placeholder expansion the engine places (and remain refused when the engine has no vision).
+ fn countTokens(srv: *Server, cx: *Cx, chat: Value) errors.Refused!usize {
+     const thinking = try fields.thinkingFields(cx, chat, srv.effort_levels);
      const on = thinking.enable orelse srv.config.enable_thinking;
      const tools = try tool_specs.active(cx, chat.get("tools"), chat.get("tool_choice"));
-     const msgs = try messages_mod.normalize(cx, chat.get("messages"), "system", srv.needs_user_after_tool);
+-    const msgs = try messages_mod.normalize(cx, chat.get("messages"), "system", srv.needs_user_after_tool);
 -    const ids_ = prompt.renderIds(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), true) catch |e| switch (e) {
-+    const ids_ = prompt.renderIds(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), thinking.effort_value, true) catch |e| switch (e) {
++    var images: messages_mod.Images = .{ .placeholder = if (srv.info.vision) |v| v.placeholder else "", .io = srv.io };
++    const take: ?*messages_mod.Images = if (srv.info.vision != null) &images else null;
++    const msgs = try messages_mod.normalizeImages(cx, chat.get("messages"), "system", srv.needs_user_after_tool, take);
++    var ids_ = prompt.renderIds(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), thinking.effort_value, true) catch |e| switch (e) {
          error.Refused => return cx.other(cx.message),
          else => |x| return x,
      };
-@@ -76,6 +77,10 @@
++    if (images.list.items.len > 0) ids_ = (try prompt.spans(srv, cx, ids_, images.list.items)).ids;
+     return ids_.len;
+ }
+ 
+@@ -76,6 +81,10 @@
              const n = countTokens(srv, &cx, chat) catch return sendError(conn, a, cx.message, if (cx.kind == .capacity) 503 else 400);
              const o = json.newObject(a) catch return;
              o.put(a, "input_tokens", json.intValue(a, n) catch return) catch return;
@@ -19438,6 +20119,18 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/anthrop
              return routes.sendValue(conn, a, 200, .{ .object = o });
          }
          break :blk .{ chat, body };
+@@ -251,7 +260,10 @@
+             const problem = p.get("error").?;
+             const message = if (problem.get("message")) |m| (if (m == .string) m.string else "generation failed") else "generation failed";
+             const kind = problem.get("type");
+-            const status: u16 = if (kind != null and kind.? == .string and std.mem.eql(u8, kind.?.string, "invalid_request_error")) 400 else 500;
++            const code = problem.get("code");
++            const overloaded = (code != null and code.? == .string and std.mem.eql(u8, code.?.string, "overloaded")) or
++                (kind != null and kind.? == .string and std.mem.eql(u8, kind.?.string, "server_error"));
++            const status: u16 = if (kind != null and kind.? == .string and std.mem.eql(u8, kind.?.string, "invalid_request_error")) 400 else if (overloaded) 503 else 500;
+             const e = errorValue(r.a, message, status) catch return error.Closed;
+             try r.send("error", e.object);
+             r.finished = true;
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/anthropic_translate.zig .probe/route-a/patched/zig/src/server/anthropic_translate.zig
 --- .probe/route-a/patched-base/zig/src/server/anthropic_translate.zig	2026-12-11 21:32:08.000000000 +0800
 +++ .probe/route-a/patched/zig/src/server/anthropic_translate.zig	2026-12-24 22:35:14.342734200 +0800
@@ -19453,7 +20146,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/anthrop
      if (config.field("format")) |fmt| {
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/chat.zig .probe/route-a/patched/zig/src/server/chat.zig
 --- .probe/route-a/patched-base/zig/src/server/chat.zig	2026-12-23 15:13:22.000000000 +0800
-+++ .probe/route-a/patched/zig/src/server/chat.zig	2026-12-25 00:26:25.685404600 +0800
++++ .probe/route-a/patched/zig/src/server/chat.zig	2026-12-25 20:03:14.297462900 +0800
 @@ -10,6 +10,7 @@
  const tool_grammar = @import("tool_grammar.zig");
  const output_diagnostics = @import("output_diagnostics.zig");
@@ -19491,11 +20184,12 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/chat.zi
      const n: i64 = @intCast(rendered.ids.len);
      if (window > 0) {
 -        const room = window - n;
-+        // The chat admission keeps its historical window-only rule (align 1, overhead 0) through the shared
-+        // helper; /v1/tokenize reports the stricter aligned 2048 / 50-token extent the engine actually places.
-+        const room: i64 = @intCast(admission.fit(@intCast(window), 1, 0, @intCast(n)));
++        // Same aligned 2048-token placement / 50-token reserve formula the engine's startFill applies (and
++        // /v1/tokenize reports), so a prompt that passes admission is one the engine can place.
++        const room: i64 = @intCast(admission.chatRoom(@intCast(window), @intCast(n)));
          if (room < 1) return cx.fail(.context_length, "{s} {d} tokens{s}, but the rendered prompt has {d} tokens and leaves no room for a reply, which exceeds the context window. Compact or shorten the conversation.", .{ errors.context_limit, window, if (srv.info.context_fitted) ", the most this server's memory budget fits" else "", n });
-         if (input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
+-        if (input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
++        if (input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @as(i64, @intCast(admission.chatPromptMax(@intCast(window), @intCast(limit)))), room });
          limit = @min(limit, room);
      }
 -    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, cx, input.messages, input.tools, rendered.ids, thinking, effort);
@@ -19574,7 +20268,15 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/chat.zi
          const a = g.a;
          const m = g.box;
          if (!g.engine_done) g.drain();
-@@ -550,6 +575,7 @@
+@@ -501,6 +526,7 @@
+             .length => "length",
+             .cancelled => "cancelled",
+             .failed => return cx.other(if (m.message.len > 0) try a.dupe(u8, m.message) else "the reply failed"),
++            .prompt_too_long => return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt or request fewer reply tokens.", .{ errors.context_limit, g.srv.info.context_window, prompt_len, g.max_tokens }),
+         };
+         const finished_ns = nowNs(g.srv.io);
+         const content_tokens = if (g.ignore_eos) g.collected.items else reply_text.stripTrailing(g.collected.items, g.srv.eos);
+@@ -550,6 +576,7 @@
          try runtime.put(a, "engine", .{ .string = g.srv.info.name });
          try runtime.put(a, "tokens_per_second", .{ .float = if (decode_s > 0) @as(f64, @floatFromInt(decode_tokens)) / decode_s else 0 });
          try runtime.put(a, "seconds", .{ .float = @max(0, total) });
@@ -19582,7 +20284,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/chat.zi
          try runtime.put(a, "prefill_seconds", if (m.stats.prefill_seconds) |p| .{ .float = p } else .null);
          const widths = try a.alloc(Value, m.widths.len);
          for (m.widths, widths) |w, *slot| slot.* = try json.intValue(a, w);
-@@ -582,6 +608,8 @@
+@@ -582,6 +609,8 @@
          try spec.put(a, "tokens_per_round", .{ .float = if (s.rounds > 0) @as(f64, @floatFromInt(g.collected.items.len)) / @as(f64, @floatFromInt(s.rounds)) else 0 });
          if (m.telemetry.len > 0) if ((try json.parse(a, m.telemetry)) == .ok) try spec.put(a, "proposer", (try json.parse(a, m.telemetry)).ok);
          const think_end: ?u32 = if (thinking) g.srv.text.tokenId(g.srv.markers.close) else null;
@@ -19591,7 +20293,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/chat.zi
          const reply: Reply = .{
              .response_channel = g.response_channel,
              .content = content,
-@@ -592,7 +620,7 @@
+@@ -592,7 +621,7 @@
              .prompt_tokens = prompt_len,
              .cached_tokens = m.cached orelse 0,
              .completion_tokens = g.collected.items.len,
@@ -19600,7 +20302,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/chat.zi
              .runtime = .{ .object = runtime },
              .speculative = .{ .object = spec },
          };
-@@ -600,7 +628,7 @@
+@@ -600,7 +629,7 @@
              log.line("warning: a reply reached max_tokens while still thinking, so its content is empty and its text is all in reasoning_content; raise max_tokens, or send chat_template_kwargs {{\"enable_thinking\": false}} (server: --no-thinking)", .{});
          var cycle_text: [32]u8 = undefined;
          const cycle = if (s.loop_period) |period| std.fmt.bufPrint(&cycle_text, " loop=period:{d}", .{period}) catch "" else "";
@@ -19621,6 +20323,26 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/chunk_p
  }
  
  /// The special tokens every piece of a role starts with.
+diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/compact.zig .probe/route-a/patched/zig/src/server/compact.zig
+--- .probe/route-a/patched-base/zig/src/server/compact.zig	2026-12-11 21:32:08.000000000 +0800
++++ .probe/route-a/patched/zig/src/server/compact.zig	2026-12-25 20:01:24.805992100 +0800
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const json = @import("json.zig");
+ const chat = @import("chat.zig");
++const admission = @import("admission.zig");
+ const stored = @import("compact_mem.zig");
+ const server_mod = @import("server.zig");
+ const Value = json.Value;
+@@ -263,7 +264,7 @@
+             }
+             return e2;
+         };
+-        const room = srv.info.context_window - @as(i64, @intCast(fitted.prompt_len));
++        const room: i64 = @intCast(admission.chatRoom(@intCast(srv.info.context_window), fitted.prompt_len));
+         if (room < 1) {
+             chat.release(srv, fitted.preparing);
+             return .{ .text = prev, .tokens = 0 };
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/control.zig .probe/route-a/patched/zig/src/server/control.zig
 --- .probe/route-a/patched-base/zig/src/server/control.zig	1970-01-01 08:00:00.000000000 +0800
 +++ .probe/route-a/patched/zig/src/server/control.zig	2026-12-24 22:32:30.125662900 +0800
@@ -21268,7 +21990,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/metrics
      var m: Metrics = .{ .gpa = gpa };
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/openai.zig .probe/route-a/patched/zig/src/server/openai.zig
 --- .probe/route-a/patched-base/zig/src/server/openai.zig	2026-12-23 15:13:22.000000000 +0800
-+++ .probe/route-a/patched/zig/src/server/openai.zig	2026-12-24 22:28:08.095999700 +0800
++++ .probe/route-a/patched/zig/src/server/openai.zig	2026-12-25 20:01:32.394689300 +0800
 @@ -153,6 +153,9 @@
      if (body.field("parallel_tool_calls")) |p| if (p == .bool and !p.bool) try sampling.put(cx.a, "tool_call_single", .{ .bool = true });
      const thinking = try fields.thinkingFields(cx, body, srv.effort_levels);
@@ -21279,6 +22001,46 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/openai.
      if (thinking.enable) |on| try sampling.put(cx.a, "enable_thinking", .{ .bool = on });
      input.fields = .{ .object = sampling };
      var policy: tool_stream.Policy = .{};
+@@ -320,7 +323,7 @@
+         const a = r.a;
+         const kind_ok = cx.kind != .other and cx.kind != .server;
+         const body = (if (kind_ok) errorBody(a, cx, field) else errorOther(a, cx.message)) catch return;
+-        r.out.vt.reply(r.out.ctx, if (kind_ok) 400 else 500, wrapError(a, body) catch return);
++        r.out.vt.reply(r.out.ctx, if (kind_ok) cx.status() else 500, wrapError(a, body) catch return);
+     }
+ 
+     /// A reply that ended before anything was sent: a refusal's 400, a failure's 500, nothing when the client left.
+@@ -467,12 +470,24 @@
+         var reply = chat.generate(r.srv, &cx, prepared, .{ .ctx = &sink_state, .call = StreamSink.call }, live) catch |e| {
+             switch (e) {
+                 error.Cancelled => return,
+-                error.Refused => if (cx.kind != .other and cx.kind != .server) {
+-                    logRefused(r.id, cx.message);
+-                    const body = errorBody(a, &cx, field) catch return;
+-                    r.emit(wrapError(a, body) catch return) catch return;
+-                    r.out.vt.event(r.out.ctx, null) catch {};
+-                    return;
++                error.Refused => {
++                    if (cx.kind == .capacity) {
++                        log.line("stream error: {s}", .{cx.message});
++                        const err = json.newObject(a) catch return;
++                        err.put(a, "message", .{ .string = cx.message }) catch return;
++                        err.put(a, "type", .{ .string = "server_error" }) catch return;
++                        err.put(a, "code", .{ .string = "overloaded" }) catch return;
++                        r.emit(wrapError(a, .{ .object = err }) catch return) catch return;
++                        r.out.vt.event(r.out.ctx, null) catch {};
++                        return;
++                    }
++                    if (cx.kind != .other and cx.kind != .server) {
++                        logRefused(r.id, cx.message);
++                        const body = errorBody(a, &cx, field) catch return;
++                        r.emit(wrapError(a, body) catch return) catch return;
++                        r.out.vt.event(r.out.ctx, null) catch {};
++                        return;
++                    }
+                 },
+                 else => {},
+             }
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/prepare_dedup_test.zig .probe/route-a/patched/zig/src/server/prepare_dedup_test.zig
 --- .probe/route-a/patched-base/zig/src/server/prepare_dedup_test.zig	1970-01-01 08:00:00.000000000 +0800
 +++ .probe/route-a/patched/zig/src/server/prepare_dedup_test.zig	2026-12-24 23:41:41.808257300 +0800
@@ -21906,7 +22668,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/prepare
 +}
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/prompt.zig .probe/route-a/patched/zig/src/server/prompt.zig
 --- .probe/route-a/patched-base/zig/src/server/prompt.zig	2026-12-11 21:32:08.000000000 +0800
-+++ .probe/route-a/patched/zig/src/server/prompt.zig	2026-12-25 00:26:28.165779300 +0800
++++ .probe/route-a/patched/zig/src/server/prompt.zig	2026-12-25 20:01:23.059343800 +0800
 @@ -7,43 +7,448 @@
  const chat = @import("chat.zig");
  const Server = @import("server.zig").Server;
@@ -22370,7 +23132,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/prompt.
      if (input.prompt) |p| switch (p) {
          .text => |t| return .{ .ids = srv.text.encode(cx.a, t, true) catch |e| switch (e) {
              error.OutOfMemory => return error.OutOfMemory,
-@@ -51,13 +456,23 @@
+@@ -51,18 +456,28 @@
          } },
          .ids => |ids| return .{ .ids = ids },
      };
@@ -22401,6 +23163,12 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/prompt.
  }
  
  /// Each image placeholder of the rendered prompt as its image's span (the vision family's prepare: the span's length and
+ /// the payload the engine reads), the images in prompt order.
+-fn spans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u8) errors.Refused!Rendered {
++pub fn spans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u8) errors.Refused!Rendered {
+     const vision = srv.info.vision orelse return cx.refuse("this server accepts text only; image, audio and video inputs are unsupported");
+     var out: std.ArrayList(u32) = .empty;
+     var placed: std.ArrayList(api.Image) = .empty;
 @@ -86,12 +501,15 @@
  }
  
@@ -22433,8 +23201,8 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/prompt.
  }
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/protocols_test.zig .probe/route-a/patched/zig/src/server/protocols_test.zig
 --- .probe/route-a/patched-base/zig/src/server/protocols_test.zig	1970-01-01 08:00:00.000000000 +0800
-+++ .probe/route-a/patched/zig/src/server/protocols_test.zig	2026-12-25 10:50:16.817906900 +0800
-@@ -0,0 +1,542 @@
++++ .probe/route-a/patched/zig/src/server/protocols_test.zig	2026-12-25 20:05:06.482274800 +0800
+@@ -0,0 +1,1017 @@
 +//! Multi-protocol onboarding coverage: vLLM tokenize/detokenize round trips, Anthropic Messages
 +//! thinking blocks, and the Responses store / previous_response_id lifecycle over the live routes.
 +const std = @import("std");
@@ -22503,6 +23271,13 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/protoco
 +    tokens: []const u32 = &[_]u32{ 'o', 'k' },
 +    vision: ?api.Vision = null,
 +    images: usize = 0,
++    window: u32 = 1048576,
++    pool: u64 = 2097152,
++    lanes: u32 = 16,
++    max_tokens: u32 = 0,
++    busy: bool = false,
++    finish_reason: api.Reason = .stop,
++    message: []const u8 = "",
 +
 +    fn engine(c: *Capture) api.Engine {
 +        return .{ .ctx = c, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
@@ -22510,17 +23285,19 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/protoco
 +
 +    fn info(ctx: *anyopaque) api.Info {
 +        const c: *Capture = @ptrCast(@alignCast(ctx));
-+        return .{ .context_window = 1048576, .context_pool = 2097152, .lanes = 16, .vision = c.vision };
++        return .{ .context_window = c.window, .context_pool = c.pool, .lanes = c.lanes, .vision = c.vision };
 +    }
 +
 +    fn submit(ctx: *anyopaque, id: api.Id, req: *const api.Request, sink: api.Sink) api.SubmitError!void {
 +        const c: *Capture = @ptrCast(@alignCast(ctx));
++        if (c.busy) return error.Busy;
 +        std.testing.allocator.free(c.prompt);
 +        c.prompt = std.testing.allocator.dupe(u32, req.prompt) catch return error.Busy;
 +        c.images = req.images.len;
++        c.max_tokens = req.max_tokens;
 +        sink.event(sink.ctx, id, &.{ .prefilled = 0 });
-+        sink.event(sink.ctx, id, &.{ .tokens = c.tokens });
-+        sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
++        if (c.finish_reason != .prompt_too_long) sink.event(sink.ctx, id, &.{ .tokens = c.tokens });
++        sink.event(sink.ctx, id, &.{ .finished = .{ .reason = c.finish_reason, .message = c.message } });
 +    }
 +
 +    fn cancel(_: *anyopaque, _: api.Id) void {}
@@ -22532,15 +23309,23 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/protoco
 +    }
 +};
 +
-+fn makeServer(text: *ByteText, backend: *Capture) !*server.Server {
-+    return try server.Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), .{
++fn baseConfig() server.Config {
++    return .{
 +        .served_name = "m",
 +        .model_ids = &.{"m"},
 +        .enable_thinking = true,
 +        .reasoning_effort = "max",
 +        .use_drafts = false,
 +        .keep_warm_s = 0,
-+    }, null);
++    };
++}
++
++fn makeServerCfg(text: *ByteText, backend: *Capture, cfg: server.Config) !*server.Server {
++    return try server.Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), cfg, null);
++}
++
++fn makeServer(text: *ByteText, backend: *Capture) !*server.Server {
++    return makeServerCfg(text, backend, baseConfig());
 +}
 +
 +fn writeAll(fd: std.c.fd_t, data: []const u8) !void {
@@ -22635,6 +23420,28 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/protoco
 +
 +fn visionPrepare(_: *anyopaque, _: Allocator, bytes: []const u8, _: *[]const u8) api.Vision.PrepareError!api.Vision.Prepared {
 +    return .{ .tokens = 1, .payload = bytes };
++}
++
++fn visionPrepareFive(_: *anyopaque, _: Allocator, bytes: []const u8, _: *[]const u8) api.Vision.PrepareError!api.Vision.Prepared {
++    return .{ .tokens = 5, .payload = bytes };
++}
++
++/// OpenAI SSE `data:` payloads from a stream body, skipping `[DONE]`.
++fn dataPayloads(a: Allocator, body: []const u8) ![]Value {
++    var out: std.ArrayList(Value) = .empty;
++    var blocks = std.mem.splitSequence(u8, body, "\n\n");
++    while (blocks.next()) |block| {
++        var lines = std.mem.splitScalar(u8, block, '\n');
++        while (lines.next()) |line| {
++            if (!std.mem.startsWith(u8, line, "data: ")) continue;
++            const text = line["data: ".len..];
++            if (std.mem.eql(u8, text, "[DONE]")) continue;
++            const parsed = try json.parse(a, text);
++            if (parsed != .ok) return error.BadReply;
++            try out.append(a, parsed.ok);
++        }
++    }
++    return out.toOwnedSlice(a);
 +}
 +
 +test "vllm tokenize/detokenize round-trips the original prompt text" {
@@ -22977,6 +23784,457 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/protoco
 +    const obj = try parseReply(a, reply);
 +    try std.testing.expectEqualStrings("completed", obj.get("status").?.string);
 +}
++
++fn chatAsk(a: Allocator, extra: []const u8) ![]u8 {
++    return std.fmt.allocPrint(a, "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{s}}}", .{extra});
++}
++
++fn completionsAsk(a: Allocator, extra: []const u8) ![]u8 {
++    return std.fmt.allocPrint(a, "{{\"model\":\"m\",\"prompt\":\"hi\"{s}}}", .{extra});
++}
++
++fn responsesAsk(a: Allocator, extra: []const u8) ![]u8 {
++    return std.fmt.allocPrint(a, "{{\"model\":\"m\",\"input\":\"hi\"{s}}}", .{extra});
++}
++
++fn anthropicAsk(a: Allocator, extra: []const u8) ![]u8 {
++    return std.fmt.allocPrint(a, "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{s}}}", .{extra});
++}
++
++fn errorOf(a: Allocator, reply: Reply) !Value {
++    const v = try parseReply(a, reply);
++    return v.get("error") orelse error.MissingError;
++}
++
++test "chat and responses admission follows the aligned extent and clamps the default at the edge" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var text: ByteText = .{};
++    var backend: Capture = .{ .window = 2048, .pool = 8192, .lanes = 4 };
++    defer std.testing.allocator.free(backend.prompt);
++    var cfg = baseConfig();
++    cfg.default_max_tokens = 32;
++    const srv = try makeServerCfg(&text, &backend, cfg);
++    defer srv.deinit();
++    const off = ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
++    const content = try a.alloc(u8, 1953); // rendered: "[user:" + content + "]" + "[gen:chat]" = 1970
++    @memset(content, 'a');
++    const body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}]{s}}}", .{ content, off });
++    const r1 = try request(srv, "POST", "/v1/chat/completions", body);
++    defer std.testing.allocator.free(r1.body);
++    try std.testing.expectEqual(@as(u16, 200), r1.status);
++    try std.testing.expectEqual(@as(usize, 1970), backend.prompt.len);
++    try std.testing.expectEqual(@as(u32, 28), backend.max_tokens); // 32 clamps to 2048 - 1970 - 50
++
++    const explicit = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"max_tokens\":29,\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}]{s}}}", .{ content, off });
++    const r2 = try request(srv, "POST", "/v1/chat/completions", explicit);
++    defer std.testing.allocator.free(r2.body);
++    try std.testing.expectEqual(@as(u16, 400), r2.status);
++    const e2 = try errorOf(a, r2);
++    try std.testing.expectEqualStrings("context_length_exceeded", e2.get("code").?.string);
++    try std.testing.expectEqualStrings("invalid_request_error", e2.get("type").?.string);
++
++    const ok = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"max_tokens\":28,\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}]{s}}}", .{ content, off });
++    const r3 = try request(srv, "POST", "/v1/chat/completions", ok);
++    defer std.testing.allocator.free(r3.body);
++    try std.testing.expectEqual(@as(u16, 200), r3.status);
++    try std.testing.expectEqual(@as(u32, 28), backend.max_tokens);
++
++    const big = try a.alloc(u8, 1981); // rendered prompt 1998: no room for a reply
++    @memset(big, 'b');
++    const big_body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}]{s}}}", .{ big, off });
++    const r4 = try request(srv, "POST", "/v1/chat/completions", big_body);
++    defer std.testing.allocator.free(r4.body);
++    try std.testing.expectEqual(@as(u16, 400), r4.status);
++    const e4 = try errorOf(a, r4);
++    try std.testing.expectEqualStrings("context_length_exceeded", e4.get("code").?.string);
++
++    const resp_body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"input\":\"{s}\"{s}}}", .{ content, off });
++    const r5 = try request(srv, "POST", "/v1/responses", resp_body);
++    defer std.testing.allocator.free(r5.body);
++    try std.testing.expectEqual(@as(u16, 200), r5.status);
++    try std.testing.expectEqual(@as(usize, 1970), backend.prompt.len);
++    try std.testing.expectEqual(@as(u32, 28), backend.max_tokens);
++    const resp_over = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"input\":\"{s}\",\"max_output_tokens\":29{s}}}", .{ content, off });
++    const r6 = try request(srv, "POST", "/v1/responses", resp_over);
++    defer std.testing.allocator.free(r6.body);
++    try std.testing.expectEqual(@as(u16, 400), r6.status);
++    const e6 = try errorOf(a, r6);
++    try std.testing.expectEqualStrings("context_length_exceeded", e6.get("code").?.string);
++}
++
++
++test "vision placeholder expansion counts the same in chat tokenize and count_tokens" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var dummy: u8 = 0;
++    const vision: api.Vision = .{ .ctx = &dummy, .placeholder = "\t", .token = 9, .prepare = visionPrepareFive };
++    var text: ByteText = .{};
++    var backend: Capture = .{ .vision = vision, .window = 2048, .pool = 8192, .lanes = 4 };
++    defer std.testing.allocator.free(backend.prompt);
++    var cfg = baseConfig();
++    cfg.default_max_tokens = 32;
++    const srv = try makeServerCfg(&text, &backend, cfg);
++    defer srv.deinit();
++    const off = ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
++    const content = try a.alloc(u8, 1946); // raw 1966 + 4 expanded placeholder tokens = 1970
++    @memset(content, 'a');
++    const image = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}";
++    const msgs = try std.fmt.allocPrint(a, "[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"}},{s}]}}]", .{ content, image });
++
++    const chat_body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"messages\":{s}{s}}}", .{ msgs, off });
++    const r1 = try request(srv, "POST", "/v1/chat/completions", chat_body);
++    defer std.testing.allocator.free(r1.body);
++    try std.testing.expectEqual(@as(u16, 200), r1.status);
++    try std.testing.expectEqual(@as(usize, 1970), backend.prompt.len);
++    try std.testing.expectEqual(@as(usize, 1), backend.images);
++    try std.testing.expectEqual(@as(u32, 28), backend.max_tokens);
++
++    const tok_body = try std.fmt.allocPrint(a, "{{\"messages\":{s}{s}}}", .{ msgs, off });
++    const r2 = try request(srv, "POST", "/v1/tokenize", tok_body);
++    defer std.testing.allocator.free(r2.body);
++    try std.testing.expectEqual(@as(u16, 200), r2.status);
++    const tok = try parseReply(a, r2);
++    try std.testing.expectEqual(@as(i64, 1970), tok.get("count").?.int64().?);
++    const toks = tok.get("tokens").?.array;
++    try std.testing.expectEqual(@as(usize, 1970), toks.len);
++    var placeholder_count: usize = 0;
++    for (toks) |t| placeholder_count += @intFromBool(t.int64().? == 9);
++    try std.testing.expectEqual(@as(usize, 5), placeholder_count);
++
++    const over_body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"max_tokens\":29,\"messages\":{s}{s}}}", .{ msgs, off });
++    const r3 = try request(srv, "POST", "/v1/chat/completions", over_body);
++    defer std.testing.allocator.free(r3.body);
++    try std.testing.expectEqual(@as(u16, 400), r3.status);
++    const e3 = try errorOf(a, r3);
++    try std.testing.expectEqualStrings("context_length_exceeded", e3.get("code").?.string);
++
++    const anth_body = try std.fmt.allocPrint(a,
++        "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"}},{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}}}]}}]{s}}}",
++        .{ content, off });
++    const r4 = try request(srv, "POST", "/v1/messages/count_tokens", anth_body);
++    defer std.testing.allocator.free(r4.body);
++    try std.testing.expectEqual(@as(u16, 200), r4.status);
++    const ct4 = try parseReply(a, r4);
++    try std.testing.expectEqual(@as(i64, 1970), ct4.get("input_tokens").?.int64().?);
++
++    const anth_tool = "{\"model\":\"m\",\"messages\":[" ++
++        "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"f\",\"input\":{}}]}," ++
++        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"text\",\"text\":\"see\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}]}]}" ++
++        "]" ++ off ++ "}";
++    const r5 = try request(srv, "POST", "/v1/messages/count_tokens", anth_tool);
++    defer std.testing.allocator.free(r5.body);
++    try std.testing.expectEqual(@as(u16, 200), r5.status);
++    const ct5 = try parseReply(a, r5);
++    const openai_tool = "{\"messages\":[" ++
++        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}," ++
++        "{\"role\":\"tool\",\"tool_call_id\":\"t1\",\"content\":[{\"type\":\"text\",\"text\":\"see\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}]}" ++
++        "]" ++ off ++ "}";
++    const r6 = try request(srv, "POST", "/v1/tokenize", openai_tool);
++    defer std.testing.allocator.free(r6.body);
++    try std.testing.expectEqual(@as(u16, 200), r6.status);
++    const tok6 = try parseReply(a, r6);
++    try std.testing.expectEqual(tok6.get("count").?.int64().?, ct5.get("input_tokens").?.int64().?);
++
++    var text2: ByteText = .{};
++    var backend2: Capture = .{ .window = 2048, .pool = 8192, .lanes = 4 };
++    defer std.testing.allocator.free(backend2.prompt);
++    const srv2 = try makeServerCfg(&text2, &backend2, cfg);
++    defer srv2.deinit();
++    const no_vision_tok = try std.fmt.allocPrint(a, "{{\"messages\":{s}{s}}}", .{ msgs, off });
++    const r7 = try request(srv2, "POST", "/v1/tokenize", no_vision_tok);
++    defer std.testing.allocator.free(r7.body);
++    try std.testing.expectEqual(@as(u16, 400), r7.status);
++    const r8 = try request(srv2, "POST", "/v1/messages/count_tokens", anth_body);
++    defer std.testing.allocator.free(r8.body);
++    try std.testing.expectEqual(@as(u16, 400), r8.status);
++}
++
++test "max_tokens boundary semantics: chat and completions" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var text: ByteText = .{};
++    var backend: Capture = .{};
++    defer std.testing.allocator.free(backend.prompt);
++    const srv = try makeServer(&text, &backend);
++    defer srv.deinit();
++
++    const ChatCase = struct { extra: []const u8, status: u16, max_tokens: ?u32 = null, code: ?[]const u8 = null };
++    for ([_]ChatCase{
++        .{ .extra = ",\"max_tokens\":-5", .status = 200, .max_tokens = 1 },
++        .{ .extra = ",\"max_tokens\":-5.0", .status = 200, .max_tokens = 1 },
++        .{ .extra = ",\"max_tokens\":\"-5\"", .status = 200, .max_tokens = 1 },
++        .{ .extra = ",\"max_tokens\":0", .status = 200, .max_tokens = 4096 },
++        .{ .extra = "", .status = 200, .max_tokens = 4096 },
++        .{ .extra = ",\"max_tokens\":-99999999999999999999", .status = 200, .max_tokens = 1 },
++        .{ .extra = ",\"max_completion_tokens\":\"-5\"", .status = 200, .max_tokens = 1 },
++        .{ .extra = ",\"max_tokens\":0,\"max_completion_tokens\":7", .status = 200, .max_tokens = 7 },
++        .{ .extra = ",\"max_tokens\":1.5", .status = 400 },
++        .{ .extra = ",\"max_tokens\":\"abc\"", .status = 400 },
++        .{ .extra = ",\"max_tokens\":true", .status = 400 },
++        .{ .extra = ",\"max_tokens\":\"1.5\"", .status = 400 },
++        .{ .extra = ",\"max_tokens\":1e300", .status = 400 },
++        .{ .extra = ",\"max_tokens\":99999999999999999999", .status = 400, .code = "context_length_exceeded" },
++    }) |c| {
++        backend.max_tokens = 0;
++        const body = try chatAsk(a, c.extra);
++        const r = try request(srv, "POST", "/v1/chat/completions", body);
++        defer std.testing.allocator.free(r.body);
++        try std.testing.expectEqual(c.status, r.status);
++        if (c.max_tokens) |m| try std.testing.expectEqual(m, backend.max_tokens);
++        if (c.code) |code| {
++            const e = try errorOf(a, r);
++            try std.testing.expectEqualStrings(code, e.get("code").?.string);
++        }
++        if (c.status == 400 and c.code == null) {
++            const e = try errorOf(a, r);
++            try std.testing.expectEqualStrings("invalid_request_error", e.get("type").?.string);
++        }
++    }
++
++    const CompletionCase = struct { extra: []const u8, status: u16, max_tokens: ?u32 = null };
++    for ([_]CompletionCase{
++        .{ .extra = ",\"max_tokens\":-5.0", .status = 200, .max_tokens = 1 },
++        .{ .extra = ",\"max_tokens\":\"-5\"", .status = 200, .max_tokens = 1 },
++        .{ .extra = ",\"max_tokens\":0", .status = 200, .max_tokens = 4096 },
++        .{ .extra = ",\"max_tokens\":1.5", .status = 400 },
++    }) |c| {
++        backend.max_tokens = 0;
++        const body = try completionsAsk(a, c.extra);
++        const r = try request(srv, "POST", "/v1/completions", body);
++        defer std.testing.allocator.free(r.body);
++        try std.testing.expectEqual(c.status, r.status);
++        if (c.max_tokens) |m| try std.testing.expectEqual(m, backend.max_tokens);
++    }
++}
++
++test "max_tokens boundary semantics: responses and anthropic" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var text: ByteText = .{};
++    var backend: Capture = .{};
++    defer std.testing.allocator.free(backend.prompt);
++    const srv = try makeServer(&text, &backend);
++    defer srv.deinit();
++
++    const ResponseCase = struct { extra: []const u8, status: u16, max_tokens: ?u32 = null, code: ?[]const u8 = null };
++    for ([_]ResponseCase{
++        .{ .extra = ",\"max_output_tokens\":-5", .status = 200, .max_tokens = 1 },
++        .{ .extra = ",\"max_output_tokens\":-5.0", .status = 200, .max_tokens = 1 },
++        .{ .extra = ",\"max_output_tokens\":\"-5\"", .status = 200, .max_tokens = 1 },
++        .{ .extra = ",\"max_output_tokens\":0", .status = 200, .max_tokens = 4096 },
++        .{ .extra = "", .status = 200, .max_tokens = 4096 },
++        .{ .extra = ",\"max_output_tokens\":-99999999999999999999", .status = 200, .max_tokens = 1 },
++        .{ .extra = ",\"max_output_tokens\":1.5", .status = 400 },
++        .{ .extra = ",\"max_output_tokens\":\"abc\"", .status = 400 },
++        .{ .extra = ",\"max_output_tokens\":99999999999999999999", .status = 400, .code = "context_length_exceeded" },
++    }) |c| {
++        backend.max_tokens = 0;
++        const body = try responsesAsk(a, c.extra);
++        const r = try request(srv, "POST", "/v1/responses", body);
++        defer std.testing.allocator.free(r.body);
++        try std.testing.expectEqual(c.status, r.status);
++        if (c.max_tokens) |m| try std.testing.expectEqual(m, backend.max_tokens);
++        if (c.code) |code| {
++            const e = try errorOf(a, r);
++            try std.testing.expectEqualStrings(code, e.get("code").?.string);
++        }
++    }
++
++    const AnthropicCase = struct { extra: []const u8, status: u16, max_tokens: ?u32 = null, needle: ?[]const u8 = null };
++    for ([_]AnthropicCase{
++        .{ .extra = ",\"max_tokens\":-5", .status = 400 },
++        .{ .extra = ",\"max_tokens\":-5.0", .status = 400 },
++        .{ .extra = ",\"max_tokens\":\"-5\"", .status = 400 },
++        .{ .extra = ",\"max_tokens\":0", .status = 400 },
++        .{ .extra = "", .status = 400 },
++        .{ .extra = ",\"max_tokens\":1.5", .status = 400 },
++        .{ .extra = ",\"max_tokens\":\"16\"", .status = 400 },
++        .{ .extra = ",\"max_tokens\":-9223372036854775808", .status = 400 },
++        .{ .extra = ",\"max_tokens\":9223372036854775807", .status = 400, .needle = "maximum context length" },
++        .{ .extra = ",\"max_tokens\":1", .status = 200, .max_tokens = 1 },
++        .{ .extra = ",\"max_tokens\":16", .status = 200, .max_tokens = 16 },
++    }) |c| {
++        backend.max_tokens = 0;
++        const body = try anthropicAsk(a, c.extra);
++        const r = try request(srv, "POST", "/v1/messages", body);
++        defer std.testing.allocator.free(r.body);
++        try std.testing.expectEqual(c.status, r.status);
++        if (c.max_tokens) |m| try std.testing.expectEqual(m, backend.max_tokens);
++        if (c.needle) |needle| {
++            const e = try errorOf(a, r);
++            try std.testing.expect(std.mem.indexOf(u8, e.get("message").?.string, needle) != null);
++        }
++    }
++}
++
++test "engine Busy maps to 503 and overloaded stream errors on every protocol" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var text: ByteText = .{};
++    var backend: Capture = .{ .busy = true };
++    defer std.testing.allocator.free(backend.prompt);
++    const srv = try makeServer(&text, &backend);
++    defer srv.deinit();
++
++    const chat = try chatAsk(a, ",\"max_tokens\":8");
++    const r1 = try request(srv, "POST", "/v1/chat/completions", chat);
++    defer std.testing.allocator.free(r1.body);
++    try std.testing.expectEqual(@as(u16, 503), r1.status);
++    const e1 = try errorOf(a, r1);
++    try std.testing.expectEqualStrings("invalid_request_error", e1.get("type").?.string);
++    try std.testing.expectEqualStrings("the engine is busy; retry shortly", e1.get("message").?.string);
++
++    const chat_stream = try chatAsk(a, ",\"max_tokens\":8,\"stream\":true");
++    const r2 = try request(srv, "POST", "/v1/chat/completions", chat_stream);
++    defer std.testing.allocator.free(r2.body);
++    try std.testing.expectEqual(@as(u16, 200), r2.status);
++    var saw_overloaded = false;
++    for (try dataPayloads(a, r2.body)) |p| {
++        const err = p.get("error") orelse continue;
++        const code = err.get("code") orelse continue;
++        if (code == .string and std.mem.eql(u8, code.string, "overloaded")) {
++            try std.testing.expectEqualStrings("server_error", err.get("type").?.string);
++            saw_overloaded = true;
++        }
++    }
++    try std.testing.expect(saw_overloaded);
++
++    const comp = try completionsAsk(a, ",\"max_tokens\":8");
++    const r3 = try request(srv, "POST", "/v1/completions", comp);
++    defer std.testing.allocator.free(r3.body);
++    try std.testing.expectEqual(@as(u16, 503), r3.status);
++
++    const responses = try responsesAsk(a, ",\"max_output_tokens\":8");
++    const r4 = try request(srv, "POST", "/v1/responses", responses);
++    defer std.testing.allocator.free(r4.body);
++    try std.testing.expectEqual(@as(u16, 503), r4.status);
++    const e4 = try errorOf(a, r4);
++    try std.testing.expectEqualStrings("invalid_request_error", e4.get("type").?.string);
++
++    const responses_stream = try responsesAsk(a, ",\"max_output_tokens\":8,\"stream\":true");
++    const r5 = try request(srv, "POST", "/v1/responses", responses_stream);
++    defer std.testing.allocator.free(r5.body);
++    try std.testing.expectEqual(@as(u16, 200), r5.status);
++    var saw_failed = false;
++    for (try parseSse(a, r5.body)) |f| {
++        if (!std.mem.eql(u8, f.event, "response.failed")) continue;
++        const err = f.data.get("response").?.get("error").?;
++        try std.testing.expectEqualStrings("server_error", err.get("code").?.string);
++        saw_failed = true;
++    }
++    try std.testing.expect(saw_failed);
++
++    const anth = try anthropicAsk(a, ",\"max_tokens\":8");
++    const r6 = try request(srv, "POST", "/v1/messages", anth);
++    defer std.testing.allocator.free(r6.body);
++    try std.testing.expectEqual(@as(u16, 503), r6.status);
++    const e6 = try errorOf(a, r6);
++    try std.testing.expectEqualStrings("overloaded_error", e6.get("type").?.string);
++
++    const anth_stream = try anthropicAsk(a, ",\"max_tokens\":8,\"stream\":true");
++    const r7 = try request(srv, "POST", "/v1/messages", anth_stream);
++    defer std.testing.allocator.free(r7.body);
++    try std.testing.expectEqual(@as(u16, 200), r7.status);
++    var saw_anth_overloaded = false;
++    for (try parseSse(a, r7.body)) |f| {
++        if (!std.mem.eql(u8, f.event, "error")) continue;
++        try std.testing.expectEqualStrings("overloaded_error", f.data.get("error").?.get("type").?.string);
++        saw_anth_overloaded = true;
++    }
++    try std.testing.expect(saw_anth_overloaded);
++}
++
++test "engine prompt_too_long maps to 400 context_length_exceeded and context stream errors" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var text: ByteText = .{};
++    var backend: Capture = .{ .finish_reason = .prompt_too_long, .message = "the prompt and its max_tokens do not fit the context window" };
++    defer std.testing.allocator.free(backend.prompt);
++    const srv = try makeServer(&text, &backend);
++    defer srv.deinit();
++
++    const chat = try chatAsk(a, ",\"max_tokens\":8");
++    const r1 = try request(srv, "POST", "/v1/chat/completions", chat);
++    defer std.testing.allocator.free(r1.body);
++    try std.testing.expectEqual(@as(u16, 400), r1.status);
++    const e1 = try errorOf(a, r1);
++    try std.testing.expectEqualStrings("invalid_request_error", e1.get("type").?.string);
++    try std.testing.expectEqualStrings("context_length_exceeded", e1.get("code").?.string);
++    try std.testing.expect(std.mem.indexOf(u8, e1.get("message").?.string, "maximum context length") != null);
++
++    const chat_stream = try chatAsk(a, ",\"max_tokens\":8,\"stream\":true");
++    const r2 = try request(srv, "POST", "/v1/chat/completions", chat_stream);
++    defer std.testing.allocator.free(r2.body);
++    try std.testing.expectEqual(@as(u16, 200), r2.status);
++    var saw_chat_code = false;
++    for (try dataPayloads(a, r2.body)) |p| {
++        const err = p.get("error") orelse continue;
++        if (err.get("code")) |code| {
++            if (code == .string and std.mem.eql(u8, code.string, "context_length_exceeded")) saw_chat_code = true;
++        }
++    }
++    try std.testing.expect(saw_chat_code);
++
++    const responses = try responsesAsk(a, ",\"max_output_tokens\":8");
++    const r3 = try request(srv, "POST", "/v1/responses", responses);
++    defer std.testing.allocator.free(r3.body);
++    try std.testing.expectEqual(@as(u16, 400), r3.status);
++    const e3 = try errorOf(a, r3);
++    try std.testing.expectEqualStrings("context_length_exceeded", e3.get("code").?.string);
++
++    const responses_stream = try responsesAsk(a, ",\"max_output_tokens\":8,\"stream\":true");
++    const r4 = try request(srv, "POST", "/v1/responses", responses_stream);
++    defer std.testing.allocator.free(r4.body);
++    try std.testing.expectEqual(@as(u16, 200), r4.status);
++    var saw_resp_code = false;
++    for (try parseSse(a, r4.body)) |f| {
++        if (!std.mem.eql(u8, f.event, "response.failed")) continue;
++        const err = f.data.get("response").?.get("error").?;
++        if (std.mem.eql(u8, err.get("code").?.string, "context_length_exceeded")) saw_resp_code = true;
++    }
++    try std.testing.expect(saw_resp_code);
++
++    const anth = try anthropicAsk(a, ",\"max_tokens\":8");
++    const r5 = try request(srv, "POST", "/v1/messages", anth);
++    defer std.testing.allocator.free(r5.body);
++    try std.testing.expectEqual(@as(u16, 400), r5.status);
++    const e5 = try errorOf(a, r5);
++    try std.testing.expectEqualStrings("invalid_request_error", e5.get("type").?.string);
++
++    const anth_stream = try anthropicAsk(a, ",\"max_tokens\":8,\"stream\":true");
++    const r6 = try request(srv, "POST", "/v1/messages", anth_stream);
++    defer std.testing.allocator.free(r6.body);
++    try std.testing.expectEqual(@as(u16, 200), r6.status);
++    var saw_anth_invalid = false;
++    for (try parseSse(a, r6.body)) |f| {
++        if (!std.mem.eql(u8, f.event, "error")) continue;
++        try std.testing.expectEqualStrings("invalid_request_error", f.data.get("error").?.get("type").?.string);
++        saw_anth_invalid = true;
++    }
++    try std.testing.expect(saw_anth_invalid);
++}
+diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/responses.zig .probe/route-a/patched/zig/src/server/responses.zig
+--- .probe/route-a/patched-base/zig/src/server/responses.zig	2026-12-23 15:13:22.000000000 +0800
++++ .probe/route-a/patched/zig/src/server/responses.zig	2026-12-25 20:01:33.060665200 +0800
+@@ -444,8 +444,10 @@
+         const message = if (problem == .object) problem.get("message") else null;
+         const kind = if (problem == .object) problem.get("type") else null;
+         const is_request = kind != null and kind.? == .string and std.mem.eql(u8, kind.?.string, "invalid_request_error");
++        const raw_code = if (problem == .object) problem.get("code") else null;
++        const context_code = raw_code != null and raw_code.? == .string and std.mem.eql(u8, raw_code.?.string, "context_length_exceeded");
+         const e = try r.obj();
+-        try r.put(e, "code", .{ .string = if (is_request) "invalid_prompt" else "server_error" });
++        try r.put(e, "code", .{ .string = if (context_code) "context_length_exceeded" else if (is_request) "invalid_prompt" else "server_error" });
+         const text = if (problem == .string) problem.string else if (message != null and message.?.truthy()) (if (message.? == .string) message.?.string else "the reply failed") else "the reply failed";
+         try r.put(e, "message", .{ .string = text });
+         const final = json.copyObject(r.a, r.base) catch return error.Closed;
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/root.zig .probe/route-a/patched/zig/src/server/root.zig
 --- .probe/route-a/patched-base/zig/src/server/root.zig	2026-12-23 15:13:22.000000000 +0800
 +++ .probe/route-a/patched/zig/src/server/root.zig	2026-12-25 01:52:32.877716600 +0800
@@ -24496,7 +25754,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/thinkin
 +}
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/tokens.zig .probe/route-a/patched/zig/src/server/tokens.zig
 --- .probe/route-a/patched-base/zig/src/server/tokens.zig	2026-12-11 21:32:08.000000000 +0800
-+++ .probe/route-a/patched/zig/src/server/tokens.zig	2026-12-24 22:35:39.812760000 +0800
++++ .probe/route-a/patched/zig/src/server/tokens.zig	2026-12-25 20:01:27.453018800 +0800
 @@ -6,6 +6,7 @@
  const messages = @import("messages.zig");
  const prompt = @import("prompt.zig");
@@ -24505,7 +25763,7 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/tokens.
  const routes = @import("routes.zig");
  const http_body = @import("http_body.zig");
  const Server = @import("server.zig").Server;
-@@ -22,10 +23,29 @@
+@@ -22,24 +23,49 @@
      return v.bool;
  }
  
@@ -24536,16 +25794,29 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/tokens.
      var ids: []const u32 = undefined;
      if (body.has("messages")) {
          const generation = try flag(cx, body, "add_generation_prompt", true);
-@@ -36,7 +56,7 @@
+-        const msgs = try messages.normalize(cx, body.get("messages"), "system", srv.needs_user_after_tool);
++        // Same image/video normalization and placeholder expansion the Chat route renders, so tokenize counts the
++        // prompt the engine would actually place (and still refuses media when the engine has no vision).
++        var images: messages.Images = .{ .placeholder = if (srv.info.vision) |v| v.placeholder else "", .io = srv.io };
++        const take: ?*messages.Images = if (srv.info.vision != null) &images else null;
++        const msgs = try messages.normalizeImages(cx, body.get("messages"), "system", srv.needs_user_after_tool, take);
+         const tools = tool_specs.active(cx, body.get("tools"), body.get("tool_choice")) catch |e| switch (e) {
+             error.Refused => return cx.refuse(cx.message), // a ValueError here is a RequestError
+             else => |x| return x,
          };
          const thinking = try fields.thinkingFields(cx, body, srv.effort_levels);
          const on = thinking.enable orelse srv.config.enable_thinking;
 -        ids = prompt.renderIds(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), generation) catch |e| switch (e) {
-+        ids = prompt.renderIds(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), thinking.effort_value, generation) catch |e| switch (e) {
++        var rendered = prompt.renderIds(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), thinking.effort_value, generation) catch |e| switch (e) {
              error.Refused => return cx.other(cx.message),
              else => |x| return x,
          };
-@@ -60,6 +80,27 @@
++        if (images.list.items.len > 0) rendered = (try prompt.spans(srv, cx, rendered, images.list.items)).ids;
++        ids = rendered;
+     } else {
+         const text = body.get("prompt");
+         if (text == null or text.? != .string) return cx.refuse("prompt must be a string (or send messages)");
+@@ -60,6 +86,27 @@
          for (ids, strs) |t, *slot| slot.* = .{ .string = srv.text.tokenString(a, t) catch "" };
          try o.put(a, "token_strs", .{ .array = strs });
      }
@@ -24575,8 +25846,8 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/tokens.
  
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/tokens_test.zig .probe/route-a/patched/zig/src/server/tokens_test.zig
 --- .probe/route-a/patched-base/zig/src/server/tokens_test.zig	1970-01-01 08:00:00.000000000 +0800
-+++ .probe/route-a/patched/zig/src/server/tokens_test.zig	2026-12-24 22:33:49.205874800 +0800
-@@ -0,0 +1,377 @@
++++ .probe/route-a/patched/zig/src/server/tokens_test.zig	2026-12-25 20:07:51.516185000 +0800
+@@ -0,0 +1,419 @@
 +//! /v1/tokenize preflight: reply budget, aligned extent and shared-pool concurrency, matching the engine's
 +//! startFill placement (align 2048, reserve 50) and the chat renderer.
 +const std = @import("std");
@@ -24953,6 +26224,48 @@ diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/tokens_
 +    const expected = admission.preflight(1048576, 2097152, 16, 32768, n);
 +    try std.testing.expectEqual(@as(i64, @intCast(expected.reply_budget_tokens)), try intOf(parsed.ok, "reply_budget_tokens"));
 +    try std.testing.expectEqual(@as(i64, @intCast(expected.max_concurrent_streams.?)), try intOf(parsed.ok, "max_concurrent_streams_for_prompt"));
++}
++
++test "count_tokens and tokenize expose exactly the documented budget field sets" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var text: ByteText = .{};
++    var backend: Capture = .{ .window = 1048576, .pool = 2097152, .lanes = 16 };
++    defer std.testing.allocator.free(backend.prompt);
++    const srv = try makeServer(&text, &backend, 32768);
++    defer srv.deinit();
++
++    const ct = try post(srv, "/v1/messages/count_tokens", "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
++    defer std.testing.allocator.free(ct.body);
++    try std.testing.expectEqual(@as(u16, 200), ct.status);
++    const ct_parsed = try json.parse(a, ct.body);
++    if (ct_parsed != .ok) return error.BadReply;
++    const ct_obj = ct_parsed.ok;
++    try std.testing.expect(ct_obj == .object);
++    const ct_expected = [_][]const u8{ "input_tokens", "reply_budget_tokens", "max_concurrent_streams_for_prompt" };
++    try std.testing.expectEqual(ct_expected.len, ct_obj.object.count());
++    for (ct_expected) |key| try std.testing.expect(ct_obj.object.contains(key));
++    for ([_][]const u8{ "requested_max_tokens", "requested_max_tokens_fits", "recommended_max_tokens", "extent_tokens", "limits_exceeded", "default_max_tokens", "align_tokens", "reserve_tokens" }) |key| {
++        try std.testing.expect(!ct_obj.object.contains(key));
++    }
++
++    const tok = try post(srv, "/v1/tokenize", "{\"prompt\":\"hi\"}");
++    defer std.testing.allocator.free(tok.body);
++    try std.testing.expectEqual(@as(u16, 200), tok.status);
++    const tok_parsed = try json.parse(a, tok.body);
++    if (tok_parsed != .ok) return error.BadReply;
++    const tok_obj = tok_parsed.ok;
++    try std.testing.expect(tok_obj == .object);
++    // docs/api-reference.md "Long-context budget preflight": base count/max_model_len/tokens plus these budget keys.
++    const tok_expected = [_][]const u8{
++        "count", "max_model_len", "tokens",
++        "default_max_tokens", "reply_budget_tokens", "requested_max_tokens", "requested_max_tokens_fits",
++        "recommended_max_tokens", "context_pool_tokens", "extent_tokens", "max_concurrent_streams_for_prompt",
++        "limits_exceeded", "align_tokens", "reserve_tokens",
++    };
++    try std.testing.expectEqual(tok_expected.len, tok_obj.object.count());
++    for (tok_expected) |key| try std.testing.expect(tok_obj.object.contains(key));
 +}
 diff -ruN '--exclude=.mimosa' .probe/route-a/patched-base/zig/src/server/tool_grammar.zig .probe/route-a/patched/zig/src/server/tool_grammar.zig
 --- .probe/route-a/patched-base/zig/src/server/tool_grammar.zig	2026-12-23 15:13:22.000000000 +0800

@@ -26,7 +26,7 @@ import math
 import os
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -47,6 +47,8 @@ DEFAULT_BENCH_DECODE_TPS = 149.1  # long_output single 149.1 tok/s
 DEFAULT_CACHED_1M_S_PER_M = 0.889
 DEFAULT_CACHED_262K_S_PER_M = 5.029
 DEFAULT_STALE_MINUTES = 10.0
+DEFAULT_MAX_GAP_SECONDS = 120.0
+DEFAULT_GAP_CHECK_HOURS = 24.0
 
 
 def dig(data: Any, *keys: str, default: Any = None) -> Any:
@@ -164,11 +166,15 @@ def filter_samples(
     return result
 
 
-def counter_delta(samples: list[dict[str, Any]], getter: Callable[[dict[str, Any]], float | None]) -> tuple[float, int]:
+def counter_delta_events(
+    samples: list[dict[str, Any]],
+    getter: Callable[[dict[str, Any]], float | None],
+) -> tuple[float, list[int]]:
+    """单调计数器增量；回退视为重启：计入重启后首个累计值并记录回退样本下标。"""
     total = 0.0
-    resets = 0
+    reset_indices: list[int] = []
     prev: float | None = None
-    for sample in samples:
+    for index, sample in enumerate(samples):
         value = getter(sample)
         if value is None:
             continue
@@ -176,9 +182,48 @@ def counter_delta(samples: list[dict[str, Any]], getter: Callable[[dict[str, Any
             if value >= prev:
                 total += value - prev
             else:
-                resets += 1
+                reset_indices.append(index)
+                total += value
         prev = value
-    return total, resets
+    return total, reset_indices
+
+
+def counter_delta(samples: list[dict[str, Any]], getter: Callable[[dict[str, Any]], float | None]) -> tuple[float, int]:
+    total, reset_indices = counter_delta_events(samples, getter)
+    return total, len(reset_indices)
+
+
+def merged_reset_count(event_lists: Iterable[Iterable[int]]) -> int:
+    """多个同步回退的指标按样本下标并集计数，避免同一重启被重复累加。"""
+    merged: set[int] = set()
+    for events in event_lists:
+        merged.update(events)
+    return len(merged)
+
+
+def find_gaps(
+    samples: list[dict[str, Any]],
+    max_gap_seconds: float,
+    since: float | None = None,
+    until: float | None = None,
+) -> list[dict[str, float]]:
+    if max_gap_seconds <= 0:
+        return []
+    points: list[float] = []
+    for sample in samples:
+        epoch = as_float(sample.get("epoch"), 0.0) or 0.0
+        if since is not None and epoch < since:
+            continue
+        if until is not None and epoch > until:
+            continue
+        points.append(epoch)
+    points.sort()
+    gaps: list[dict[str, float]] = []
+    for t0, t1 in zip(points, points[1:]):
+        dt = t1 - t0
+        if dt > max_gap_seconds:
+            gaps.append({"start": t0, "end": t1, "seconds": dt})
+    return gaps
 
 
 def last_value(samples: list[dict[str, Any]], getter: Callable[[dict[str, Any]], float | None]) -> float | None:
@@ -203,6 +248,7 @@ class ReportConfig:
     hit_warn_pct: float = DEFAULT_HIT_WARN_PCT
     mom_warn_pct: float = DEFAULT_MOM_WARN_PCT
     idle_warn_pct: float = DEFAULT_IDLE_WARN_PCT
+    max_gap_seconds: float = DEFAULT_MAX_GAP_SECONDS
     since: float | None = None
     until: float | None = None
     days: float | None = DEFAULT_DAYS
@@ -217,26 +263,37 @@ def summarize_window(samples: list[dict[str, Any]], cfg: ReportConfig) -> dict[s
     span_s = max(0.0, last_epoch - first_epoch)
     span_h = span_s / 3600.0
 
-    lat_n_delta, lat_n_resets = counter_delta(samples, lambda s: as_float(dig(s, "sec", "lat_n")))
-    req_done_delta, req_resets = counter_delta(samples, lambda s: as_float(dig(s, "req", "done")))
-    prompt_delta, prompt_resets = counter_delta(samples, lambda s: as_float(dig(s, "tok", "prompt")))
-    cached_delta, cached_resets = counter_delta(samples, lambda s: as_float(dig(s, "tok", "cached")))
-    gen_delta, gen_resets = counter_delta(samples, lambda s: as_float(dig(s, "tok", "gen")))
-    pre_s_delta, pre_resets = counter_delta(samples, lambda s: as_float(dig(s, "sec", "pre")))
-    dec_s_delta, _ = counter_delta(samples, lambda s: as_float(dig(s, "sec", "dec")))
-    lat_s_delta, _ = counter_delta(samples, lambda s: as_float(dig(s, "sec", "lat")))
-    ttft_s_delta, _ = counter_delta(samples, lambda s: as_float(dig(s, "sec", "ttft")))
-    ok_delta, _ = counter_delta(samples, lambda s: as_float(dig(s, "req", "ok")))
-    c4_delta, _ = counter_delta(samples, lambda s: as_float(dig(s, "req", "c4")))
-    c5_delta, _ = counter_delta(samples, lambda s: as_float(dig(s, "req", "c5")))
-    resets = sum([lat_n_resets, req_resets, prompt_resets, cached_resets, gen_resets, pre_resets])
+    lat_n_delta, lat_n_events = counter_delta_events(samples, lambda s: as_float(dig(s, "sec", "lat_n")))
+    req_done_delta, req_events = counter_delta_events(samples, lambda s: as_float(dig(s, "req", "done")))
+    prompt_delta, prompt_events = counter_delta_events(samples, lambda s: as_float(dig(s, "tok", "prompt")))
+    cached_delta, cached_events = counter_delta_events(samples, lambda s: as_float(dig(s, "tok", "cached")))
+    gen_delta, gen_events = counter_delta_events(samples, lambda s: as_float(dig(s, "tok", "gen")))
+    pre_s_delta, pre_events = counter_delta_events(samples, lambda s: as_float(dig(s, "sec", "pre")))
+    dec_s_delta, dec_events = counter_delta_events(samples, lambda s: as_float(dig(s, "sec", "dec")))
+    lat_s_delta, lat_events = counter_delta_events(samples, lambda s: as_float(dig(s, "sec", "lat")))
+    ttft_s_delta, ttft_events = counter_delta_events(samples, lambda s: as_float(dig(s, "sec", "ttft")))
+    ttft_n_present = any(as_float(dig(s, "sec", "ttft_n")) is not None for s in samples)
+    ttft_n_delta, ttft_n_events = counter_delta_events(samples, lambda s: as_float(dig(s, "sec", "ttft_n")))
+    ok_delta, ok_events = counter_delta_events(samples, lambda s: as_float(dig(s, "req", "ok")))
+    c4_delta, c4_events = counter_delta_events(samples, lambda s: as_float(dig(s, "req", "c4")))
+    c5_delta, c5_events = counter_delta_events(samples, lambda s: as_float(dig(s, "req", "c5")))
+    resets = merged_reset_count([
+        lat_n_events, req_events, prompt_events, cached_events, gen_events, pre_events,
+        dec_events, lat_events, ttft_events, ttft_n_events, ok_events, c4_events, c5_events,
+    ])
 
     completed = lat_n_delta if lat_n_delta > 0 else req_done_delta
     uncached_delta = max(0.0, prompt_delta - cached_delta)
     hit_ratio = (cached_delta / prompt_delta * 100.0) if prompt_delta > 0 else None
 
     avg_latency_s = (lat_s_delta / lat_n_delta) if lat_n_delta > 0 else None
-    avg_ttft_s = (ttft_s_delta / lat_n_delta) if lat_n_delta > 0 else None
+    if ttft_n_present:
+        ttft_count = ttft_n_delta
+        ttft_count_basis = "sec.ttft_n"
+    else:
+        ttft_count = lat_n_delta
+        ttft_count_basis = "sec.lat_n_fallback"
+    avg_ttft_s = (ttft_s_delta / ttft_count) if ttft_count > 0 else None
     decode_tps_runtime = (gen_delta / dec_s_delta) if dec_s_delta > 0 and gen_delta > 0 else None
     prefill_tps_uncached_runtime = (
         uncached_delta / pre_s_delta if pre_s_delta > 0 and uncached_delta > 0 else None
@@ -276,6 +333,8 @@ def summarize_window(samples: list[dict[str, Any]], cfg: ReportConfig) -> dict[s
     power_seconds = 0.0
     power_missing_intervals = 0
     power_present = False
+    gaps: list[dict[str, float]] = []
+    gap_seconds = 0.0
     hourly: dict[str, dict[str, Any]] = {}
     for sample in samples:
         label = hour_label(sample)
@@ -319,6 +378,11 @@ def summarize_window(samples: list[dict[str, Any]], cfg: ReportConfig) -> dict[s
         slot["prompt_tokens"] += prompt_iv
         slot["gen_tokens"] += gen_iv
 
+        if cfg.max_gap_seconds > 0 and dt > cfg.max_gap_seconds:
+            gaps.append({"start": t0, "end": t1, "seconds": dt})
+            gap_seconds += dt
+            continue
+
         if busy:
             busy_seconds += dt
         else:
@@ -353,7 +417,11 @@ def summarize_window(samples: list[dict[str, Any]], cfg: ReportConfig) -> dict[s
     avg_power_idle_w = (energy_idle_local_wh / (idle_seconds / 3600.0)) if power_present and idle_seconds > 0 else None
     kwh_total = energy_total_wh / 1000.0 if power_present else None
     span_days = span_s / 86400.0 if span_s > 0 else 0.0
-    kwh_per_day = (kwh_total / span_days) if (kwh_total is not None and span_days > 0) else None
+    # 日能耗按有功率样本覆盖时长折算，避免遥测缺口把 kWh/天 系统性拉低。
+    kwh_per_day = (
+        kwh_total / (power_seconds / 86400.0)
+        if (kwh_total is not None and power_seconds > 0) else None
+    )
 
     total_tokens = prompt_delta + gen_delta
     total_tokens_m = total_tokens / 1e6
@@ -488,6 +556,11 @@ def summarize_window(samples: list[dict[str, Any]], cfg: ReportConfig) -> dict[s
         "last_epoch": last_epoch,
         "span_s": span_s,
         "span_hours": span_h,
+        "covered_seconds": busy_seconds + idle_seconds,
+        "gap_count": len(gaps),
+        "gap_seconds": gap_seconds,
+        "max_gap_seconds_observed": max((g["seconds"] for g in gaps), default=0.0),
+        "gaps": gaps,
         "resets": resets,
         "requests": completed,
         "http_ok_delta": ok_delta,
@@ -504,6 +577,8 @@ def summarize_window(samples: list[dict[str, Any]], cfg: ReportConfig) -> dict[s
         "decode_seconds": dec_s_delta,
         "latency_seconds": lat_s_delta,
         "ttft_seconds": ttft_s_delta,
+        "ttft_count": ttft_count,
+        "ttft_count_basis": ttft_count_basis,
         "avg_latency_s": avg_latency_s,
         "avg_ttft_s": avg_ttft_s,
         "decode_tps_runtime": decode_tps_runtime,
@@ -595,6 +670,13 @@ def compute_report(
 
     if summary["resets"] > 0:
         warn("counter_reset", f"检测到计数器回退/引擎重启 {summary['resets']} 次，增量按正值累计")
+    if summary["gap_count"] > 0:
+        warn(
+            "telemetry_gap",
+            f"检测到 {summary['gap_count']} 个遥测缺口（>{cfg.max_gap_seconds:g}s，合计 "
+            f"{summary['gap_seconds']:.0f}s，最大 {summary['max_gap_seconds_observed']:.0f}s），"
+            "已从忙闲/能耗积分剔除",
+        )
     hit = summary["hit_ratio_pct"]
     if hit is not None and hit < cfg.hit_warn_pct:
         warn("hit_ratio_low", f"缓存命中率 {hit:.2f}% < {cfg.hit_warn_pct:.1f}%")
@@ -640,6 +722,7 @@ def compute_report(
             "hit_warn_pct": cfg.hit_warn_pct,
             "mom_warn_pct": cfg.mom_warn_pct,
             "idle_warn_pct": cfg.idle_warn_pct,
+            "max_gap_seconds": cfg.max_gap_seconds,
         },
         "summary": summary,
         "mom": mom,
@@ -681,7 +764,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     add(f"| generation tokens | {s['generation_tokens']:.0f} | |")
     add(f"| 缓存命中率 | {fmt(s['hit_ratio_pct'])}% | 阈值 <{cfg['hit_warn_pct']:g}% WARN |")
     add(f"| 每请求 prompt / 输出 tokens | {fmt(s['per_request_prompt'], 1)} / {fmt(s['per_request_output'], 1)} | |")
-    add(f"| 平均请求延迟 / TTFT | {fmt(s['avg_latency_s'])} s / {fmt(s['avg_ttft_s'])} s | latency/ttft sum ÷ count |")
+    add(f"| 平均请求延迟 / TTFT | {fmt(s['avg_latency_s'])} s / {fmt(s['avg_ttft_s'])} s | latency sum ÷ lat_n；TTFT sum ÷ {s['ttft_count_basis']} |")
     add(f"| 运行期解码速率 | {fmt(s['decode_tps_runtime'], 2)} tok/s | generation_tokens ÷ decode_seconds |")
     add(f"| 运行期 uncached prefill 速率 | {fmt(s['prefill_tps_uncached_runtime'], 1)} tok/s | uncached_tokens ÷ prefill_seconds |")
     add(f"| 运行期 prompt 聚合 prefill 速率 | {fmt(s['prefill_tps_prompt_runtime'], 1)} tok/s | prompt_tokens ÷ prefill_seconds |")
@@ -713,16 +796,19 @@ def render_markdown(report: dict[str, Any]) -> str:
     add(f"| 忙时 / 空闲能耗 | {fmt(power['energy_busy_wh'], 2)} / {fmt(power['energy_idle_wh'], 2)} Wh | 区间有请求/运行即忙 |")
     add(f"| 空闲时间占比 / 空闲能耗占比 | {fmt(power['idle_time_share_pct'], 1)}% / {fmt(power['idle_energy_share_pct'], 1)}% | 阈值 >{cfg['idle_warn_pct']:g}% WARN |")
     add(f"| rank0 平均功率（总/忙/空闲） | {fmt(power['avg_power_w_rank0'], 2)} / {fmt(power['avg_power_busy_w_rank0'], 2)} / {fmt(power['avg_power_idle_w_rank0'], 2)} W | GPU rail |")
-    add(f"| 日能耗 | {fmt(s['cost']['energy_kwh_per_day'], 3)} kWh/天 | 仅 GPU rail ×{power['nodes']} |")
+    add(f"| 日能耗 | {fmt(s['cost']['energy_kwh_per_day'], 3)} kWh/天 | 仅 GPU rail ×{power['nodes']}；按有功率样本覆盖时长折算 |")
     add(f"| 全包 Wh/1M tokens（含空闲） | {fmt(wh['all_in_total'], 2)} Wh/1M | 总能耗 ÷ (prompt+output) |")
     add(f"| 忙时 Wh/1M tokens | {fmt(wh['busy_only_total'], 2)} Wh/1M | 仅忙时能耗 ÷ (prompt+output) |")
     add(f"| 全包 Wh/1M prompt / uncached prompt / output | {fmt(wh['all_in_prompt'], 2)} / {fmt(wh['all_in_uncached_prompt'], 2)} / {fmt(wh['all_in_output'], 2)} | 空闲能耗按 token 类型分摊 |")
     add(f"| 仅空闲 Wh/1M tokens | N/A | 空闲期无 token 产出（空闲能耗单列 {fmt(power['energy_idle_wh'], 2)} Wh） |")
     if power["missing_intervals"]:
         add(f"| 缺失功率区间 | {power['missing_intervals']:.0f} | 该区间不计入能耗 |")
+    if s.get("gap_count"):
+        add(f"| 遥测缺口区间 | {s['gap_count']:.0f} 个 / {s['gap_seconds']:.0f} s | 间隔 >{cfg['max_gap_seconds']:g}s，不计入忙闲/能耗积分（最大 {s['max_gap_seconds_observed']:.0f}s） |")
     add("")
     add("> 60s 点采样 + 梯形积分；忙时判定包含 running/waiting 端点或区间内完成请求/prompt 增量，"
-        "短请求突发可能被部分归入空闲，Wh/1M 仅作内部容量/计费评审基线。")
+        "短请求突发可能被部分归入空闲，Wh/1M 仅作内部容量/计费评审基线；"
+        "相邻样本间隔超过 max_gap_seconds 的缺口区间从忙闲/能耗积分中剔除。")
     add("")
 
     add("## 4. 并发与突发画像")
@@ -798,6 +884,10 @@ def render_markdown(report: dict[str, Any]) -> str:
     add(f"- **采样节点**：sampler 仅记录 rank0 本地 GPU rail；本报告按 ×{power['nodes']} 节点线性估算，"
         "若节点功耗不同需用 `--nodes 1` 查看单节点。")
     add("- **requests_total** 含未鉴权 /health、/metrics 探针；完成请求口径使用 latency histogram count。")
+    add(f"- **TTFT 口径**：平均 TTFT = time_to_first_token_seconds_sum 增量 ÷ time_to_first_token_seconds_count"
+        f"（sec.ttft_n）；本次分母来源 {s['ttft_count_basis']}。旧样本缺 sec.ttft_n 时回退 lat_n。")
+    add("- **遥测缺口**：相邻样本间隔超过 max_gap_seconds 视为采集缺失，不计入空闲/忙时占比与能耗积分，"
+        "但跨缺口的计数器净增量仍计入 token/请求总量（若缺口内发生重启则按 counter reset 处理）。")
     add("- **bench 口径**：1M 冷 prefill 642.70s 期间有外部并发请求，仅参考值；当前样本可能包含 bench 阶段。")
     add("- **未执行/未覆盖**：满载功耗、整机 kWh、价格基线、按调用方/团队身份分摊（sampler 不读 key/身份）、自动停机/降频评估（power.limit N/A）。")
     add("- 首期需连续采集 7 天后再作为正式基线；本报告不修改任何服务配置。")
@@ -829,14 +919,18 @@ def csv_rows(report: dict[str, Any]) -> list[dict[str, str]]:
     add("meta", "span_hours", s["span_hours"], "h")
     add("meta", "first_epoch", s["first_epoch"], "epoch", epoch_to_utc(s["first_epoch"]))
     add("meta", "last_epoch", s["last_epoch"], "epoch", epoch_to_utc(s["last_epoch"]))
+    add("meta", "resets", s["resets"], "", "")
+    add("meta", "gap_count", s["gap_count"], "intervals", "")
+    add("meta", "gap_seconds", s["gap_seconds"], "s", "")
     for key in (
         "requests", "prompt_tokens", "cached_tokens", "uncached_tokens", "generation_tokens",
         "hit_ratio_pct", "per_request_prompt", "per_request_output", "prefill_seconds",
-        "decode_seconds", "latency_seconds", "ttft_seconds", "avg_latency_s", "avg_ttft_s",
+        "decode_seconds", "latency_seconds", "ttft_seconds", "ttft_count", "avg_latency_s", "avg_ttft_s",
         "decode_tps_runtime", "prefill_tps_uncached_runtime", "prefill_tps_prompt_runtime",
         "http_ok_delta", "http_4xx_delta", "http_5xx_delta",
     ):
         add("tokens", key, s[key], "")
+    add("tokens", "ttft_count_basis", s["ttft_count_basis"], "")
     for key, value in s["gpu_sec_per_1m"].items():
         add("gpu_sec_per_1m", key, value, "s/1M")
     for key in (
@@ -906,7 +1000,15 @@ def write_text_safely(path: Path, text: str) -> None:
         raise
 
 
-def check_latest(paths: list[Path], stale_minutes: float, now_epoch: float | None) -> tuple[str, int, str]:
+def check_latest(
+    paths: list[Path],
+    stale_minutes: float,
+    now_epoch: float | None,
+    *,
+    max_gap_seconds: float = DEFAULT_MAX_GAP_SECONDS,
+    gap_check_hours: float = DEFAULT_GAP_CHECK_HOURS,
+    cfg: ReportConfig | None = None,
+) -> tuple[str, int, str]:
     if not paths:
         return "FAIL", 2, "FAIL check: no telemetry JSONL found"
     samples, errors = load_samples(paths)
@@ -916,16 +1018,47 @@ def check_latest(paths: list[Path], stale_minutes: float, now_epoch: float | Non
     epoch = as_float(last.get("epoch"), 0.0) or 0.0
     now = now_epoch if now_epoch is not None else datetime.now(tz=timezone.utc).timestamp()
     age_min = (now - epoch) / 60.0
-    detail = (
-        f"samples={len(samples)} last={epoch_to_utc(epoch)} age={age_min:.1f}min "
-        f"status={last.get('status', '?')} errors={len(errors)}"
-    )
-    if errors:
-        return "WARN", 1, f"WARN check: {detail}"
+    window_since = (now - gap_check_hours * 3600.0) if gap_check_hours > 0 else None
+    gaps = find_gaps(samples, max_gap_seconds, since=window_since, until=now)
+    recent = filter_samples(samples, window_since, now, None)
+
+    threshold_codes: list[str] = []
+    threshold_status = "PASS"
+    if len(recent) >= 2:
+        base_cfg = cfg or ReportConfig()
+        window_cfg = replace(base_cfg, since=window_since, until=now, days=0.0,
+                             max_gap_seconds=max_gap_seconds)
+        report = compute_report(samples, window_cfg)
+        threshold_codes = [f"{item['code']}:{item['severity']}" for item in report["warnings"]]
+        threshold_status = report["status"]
+
+    detail_parts = [
+        f"samples={len(samples)}",
+        f"last={epoch_to_utc(epoch)}",
+        f"age={age_min:.1f}min",
+        f"status={last.get('status', '?')}",
+        f"errors={len(errors)}",
+    ]
+    if gaps:
+        gap_total = sum(gap["seconds"] for gap in gaps)
+        gap_max = max(gap["seconds"] for gap in gaps)
+        detail_parts.append(f"gaps={len(gaps)} gap_total_s={gap_total:.0f} gap_max_s={gap_max:.0f}")
+    if threshold_codes:
+        detail_parts.append("thresholds=[" + ",".join(threshold_codes) + "]")
+    detail = " ".join(detail_parts)
+
+    if threshold_status == "FAIL":
+        return "FAIL", 2, f"FAIL check: threshold FAIL {detail}"
     if age_min > stale_minutes:
         return "WARN", 1, f"WARN check: stale sample (age {age_min:.1f}min > {stale_minutes:g}min) {detail}"
     if age_min < -5.0:
         return "WARN", 1, f"WARN check: sample timestamp in the future {detail}"
+    if gaps:
+        return "WARN", 1, f"WARN check: telemetry gap detected {detail}"
+    if errors:
+        return "WARN", 1, f"WARN check: {detail}"
+    if threshold_status == "WARN":
+        return "WARN", 1, f"WARN check: threshold WARN {detail}"
     return "PASS", 0, f"PASS check: {detail}"
 
 
@@ -1001,6 +1134,84 @@ def synthetic_samples() -> list[dict[str, Any]]:
     return samples
 
 
+def synthetic_reset_samples() -> list[dict[str, Any]]:
+    """4 个样本：第 3 个样本计数器整体回退（模拟引擎重启），重启后首个累计值应计入。"""
+    base = 1798110000.0
+    rows = (
+        (10, 1000, 800, 100, 10.0, 20.0, 40.0, 8.0, 10),
+        (14, 1400, 1120, 140, 14.0, 28.0, 56.0, 11.2, 14),
+        (3, 300, 240, 30, 3.0, 6.0, 12.0, 2.4, 3),
+        (5, 500, 400, 50, 5.0, 10.0, 20.0, 4.0, 5),
+    )
+    samples: list[dict[str, Any]] = []
+    for index, (done, prompt, cached, gen, pre, dec, lat, ttft, ttft_n) in enumerate(rows):
+        epoch = base + index * 60.0
+        samples.append({
+            "ts": datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+            "epoch": epoch,
+            "req": {
+                "done": done, "ok": done, "c4": 0, "c5": 0,
+                "unauth": 0, "unauth_ok": 0, "unauth4": 0,
+                "running": 0, "waiting": 0,
+            },
+            "tok": {"prompt": prompt, "cached": cached, "gen": gen},
+            "sec": {
+                "lat_n": done, "lat": lat, "pre_n": done, "pre": pre,
+                "dec_n": done, "dec": dec, "ttft_n": ttft_n, "ttft": ttft,
+            },
+            "gpu": {"w": 50.0, "util": 80, "n": 1},
+            "host": {"mem": 28000.0, "swap": 5000.0, "psi10": 0.1, "psif10": 0.02, "load1": 1.2},
+            "kv": {"count": 100, "bytes": 1000},
+            "status": "PASS", "warn": [],
+        })
+    return samples
+
+
+def synthetic_gap_samples(gap_seconds: float = 4419.0) -> list[dict[str, Any]]:
+    """10 个活跃样本 + 4419s 缺口（计数不变）+ 10 个活跃样本，用于验证缺口不计入空闲。"""
+    base = 1798120000.0
+    epochs = [base + index * 60.0 for index in range(10)]
+    epoch_before_gap = epochs[-1]
+    epochs.extend(epoch_before_gap + gap_seconds + index * 60.0 for index in range(10))
+    counters = {"done": 0, "prompt": 0, "cached": 0, "gen": 0,
+                "lat": 0.0, "pre": 0.0, "dec": 0.0, "ttft": 0.0}
+    samples: list[dict[str, Any]] = []
+    for index, epoch in enumerate(epochs):
+        if index > 0 and index != 10:
+            # index==10 是缺口后首个样本，保持计数不变，使该区间在旧逻辑下被判为空闲
+            counters["done"] += 1
+            counters["prompt"] += 100_000
+            counters["cached"] += 90_000
+            counters["gen"] += 1_500
+            counters["lat"] += 50.0
+            counters["pre"] += 10.0
+            counters["dec"] += 40.0
+            counters["ttft"] += 11.0
+        samples.append({
+            "ts": datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+            "epoch": epoch,
+            "req": {
+                "done": counters["done"], "ok": counters["done"], "c4": 0, "c5": 0,
+                "unauth": 0, "unauth_ok": 0, "unauth4": 0,
+                "running": 0, "waiting": 0,
+            },
+            "tok": {
+                "prompt": counters["prompt"], "cached": counters["cached"], "gen": counters["gen"],
+            },
+            "sec": {
+                "lat_n": counters["done"], "lat": counters["lat"],
+                "pre_n": counters["done"], "pre": counters["pre"],
+                "dec_n": counters["done"], "dec": counters["dec"],
+                "ttft_n": counters["done"], "ttft": counters["ttft"],
+            },
+            "gpu": {"w": 20.0, "util": 50, "n": 1},
+            "host": {"mem": 28000.0, "swap": 5000.0, "psi10": 0.1, "psif10": 0.02, "load1": 1.2},
+            "kv": {"count": 100, "bytes": 1000},
+            "status": "PASS", "warn": [],
+        })
+    return samples
+
+
 def self_test() -> int:
     samples = synthetic_samples()
     base = 1798100000.0
@@ -1066,9 +1277,9 @@ def self_test() -> int:
     # 未配置价格时环比退化为物理代理 GPU-rail Wh/1M
     assert report_nomoney["mom"]["basis"] == "gpu_rail_wh_per_1m_total_tokens", report_nomoney["mom"]
 
-    # 低命中率阈值
+    # 低命中率阈值（含窗口首样本，避免被误判为计数器回退）
     low_hit = synthetic_samples()
-    for row in low_hit[61:]:
+    for row in low_hit[60:]:
         row["tok"]["cached"] = row["tok"]["prompt"] // 2
     low_cfg = ReportConfig(lanes=16, nodes=1, since=current_since, until=current_until, days=0.0)
     low_report = compute_report(low_hit, low_cfg)
@@ -1096,6 +1307,67 @@ def self_test() -> int:
     # 空样本 -> FAIL
     empty_report = compute_report([], ReportConfig(days=0.0))
     assert empty_report["status"] == "FAIL" and empty_report["exit_code"] == 2
+
+    # counter 回退：重启后首个累计值计入，多指标同步回退只计 1 次 reset
+    total, resets = counter_delta(
+        [{"v": 10}, {"v": 14}, {"v": 3}, {"v": 5}],
+        lambda row: as_float(row.get("v")),
+    )
+    assert abs(total - 9.0) < 1e-6 and resets == 1, (total, resets)
+
+    reset_base = 1798110000.0
+    reset_cfg = ReportConfig(lanes=16, nodes=1, since=reset_base, until=reset_base + 180.0, days=0.0)
+    reset_report = compute_report(synthetic_reset_samples(), reset_cfg)
+    rs = reset_report["summary"]
+    assert abs(rs["requests"] - 9.0) < 1e-6, rs["requests"]          # 4 + 3 + 2
+    assert abs(rs["prompt_tokens"] - 900.0) < 1e-6, rs["prompt_tokens"]
+    assert abs(rs["cached_tokens"] - 720.0) < 1e-6, rs["cached_tokens"]
+    assert abs(rs["generation_tokens"] - 90.0) < 1e-6, rs["generation_tokens"]
+    assert abs(rs["avg_latency_s"] - 4.0) < 1e-6, rs["avg_latency_s"]
+    assert rs["resets"] == 1, rs["resets"]                           # 多个同步回退指标不重复计数
+    assert any(w["code"] == "counter_reset" for w in reset_report["warnings"]), reset_report["warnings"]
+
+    # TTFT：使用 sec.ttft_n 作分母；旧样本缺 ttft_n 时回退 lat_n
+    ttft_samples = synthetic_reset_samples()
+    for row, ttft_n in zip(ttft_samples, (5, 9, 2, 4)):
+        row["sec"]["ttft_n"] = ttft_n
+    ttft_report = compute_report(ttft_samples, reset_cfg)
+    ts = ttft_report["summary"]
+    assert ts["ttft_count"] == 8.0, ts["ttft_count"]              # 4 + 2 + 2
+    assert ts["ttft_count_basis"] == "sec.ttft_n", ts["ttft_count_basis"]
+    assert abs(ts["avg_ttft_s"] - 7.2 / 8.0) < 1e-6, ts["avg_ttft_s"]
+    fallback_samples = synthetic_reset_samples()
+    for row in fallback_samples:
+        row["sec"].pop("ttft_n", None)
+    fallback_report = compute_report(fallback_samples, reset_cfg)
+    fs = fallback_report["summary"]
+    assert fs["ttft_count_basis"] == "sec.lat_n_fallback", fs["ttft_count_basis"]
+    assert abs(fs["avg_ttft_s"] - 0.8) < 1e-6, fs["avg_ttft_s"]
+
+    # 遥测缺口：4419s 缺口不计入空闲时间/空闲能耗，并产生 telemetry_gap 告警
+    gap_base = 1798120000.0
+    gap_samples = synthetic_gap_samples()
+    gap_end = gap_samples[-1]["epoch"]
+    gap_cfg = ReportConfig(lanes=16, nodes=1, since=gap_base, until=gap_end, days=0.0)
+    gap_report = compute_report(gap_samples, gap_cfg)
+    gs = gap_report["summary"]
+    assert gs["gap_count"] == 1 and abs(gs["gap_seconds"] - 4419.0) < 1e-6, gs["gap_seconds"]
+    assert abs(gs["max_gap_seconds_observed"] - 4419.0) < 1e-6
+    assert abs(gs["covered_seconds"] - 1080.0) < 1e-6, gs["covered_seconds"]
+    assert gs["power"]["idle_seconds"] == 0.0, gs["power"]["idle_seconds"]
+    assert gs["power"]["energy_idle_wh"] == 0.0, gs["power"]["energy_idle_wh"]
+    assert abs(gs["power"]["energy_total_wh"] - 6.0) < 1e-6, gs["power"]["energy_total_wh"]
+    assert gs["power"]["idle_time_share_pct"] == 0.0, gs["power"]["idle_time_share_pct"]
+    assert abs(gs["requests"] - 18.0) < 1e-6, gs["requests"]
+    gap_codes = {w["code"] for w in gap_report["warnings"]}
+    assert "telemetry_gap" in gap_codes and "idle_share_high" not in gap_codes, gap_codes
+    # 对照：若禁用缺口检测（阈值大于缺口），该区间会被当作空闲并触发 idle_share_high
+    contaminated_cfg = ReportConfig(
+        lanes=16, nodes=1, since=gap_base, until=gap_end, days=0.0, max_gap_seconds=10_000.0,
+    )
+    contaminated = compute_report(gap_samples, contaminated_cfg)
+    assert contaminated["summary"]["power"]["idle_seconds"] == 4419.0
+    assert any(w["code"] == "idle_share_high" for w in contaminated["warnings"]), contaminated["warnings"]
 
     # 非法 --since/--until -> ValueError（CLI 捕获后输出 FAIL 并返回 2）
     assert parse_time_arg(None) is None
@@ -1126,8 +1398,26 @@ def self_test() -> int:
         assert len(discover_paths(Path(tmp), [], 7.0)) == 1
         assert len(discover_paths(Path(tmp), [], None)) == 2
 
+        # --check 缺口检测：最新样本新鲜但窗口内存在 4419s 缺口 -> WARN
+        gap_path = Path(tmp) / "gap.jsonl"
+        gap_path.write_text("\n".join(json.dumps(r) for r in gap_samples) + "\n", encoding="utf-8")
+        status, code, msg = check_latest(
+            [gap_path], 10.0, gap_end + 60.0, max_gap_seconds=120.0, gap_check_hours=24.0,
+        )
+        assert status == "WARN" and code == 1 and "gap" in msg.lower(), msg
+
+        # --check 阈值检测：全历史低命中率且无 reset/缺口 -> WARN（threshold）
+        low_check = synthetic_samples()
+        for row in low_check:
+            row["tok"]["cached"] = row["tok"]["prompt"] // 2
+        low_path = Path(tmp) / "lowhit.jsonl"
+        low_path.write_text("\n".join(json.dumps(r) for r in low_check) + "\n", encoding="utf-8")
+        low_end = low_check[-1]["epoch"]
+        status, code, msg = check_latest([low_path], 10.0, low_end + 60.0)
+        assert status == "WARN" and code == 1 and "hit_ratio_low" in msg, msg
+
     print("PASS self-test: unit cost math, bench/runtime dual calibers, power, concurrency, "
-          "cost/month-over-month and threshold checks verified")
+          "cost/month-over-month, counter reset, TTFT denominator, telemetry gaps and threshold checks verified")
     return 0
 
 
@@ -1151,6 +1441,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hit-warn-pct", type=float, default=DEFAULT_HIT_WARN_PCT)
     parser.add_argument("--mom-warn-pct", type=float, default=DEFAULT_MOM_WARN_PCT)
     parser.add_argument("--idle-warn-pct", type=float, default=DEFAULT_IDLE_WARN_PCT)
+    parser.add_argument("--max-gap-seconds", type=float, default=DEFAULT_MAX_GAP_SECONDS,
+                        help="相邻样本间隔超过该值视为遥测缺口（不计入忙闲/能耗积分；<=0 禁用）")
+    parser.add_argument("--gap-check-hours", type=float, default=DEFAULT_GAP_CHECK_HOURS,
+                        help="--check 模式的缺口/阈值扫描窗口（小时）")
     parser.add_argument("--format", choices=["md", "csv", "json"], default="md")
     parser.add_argument("--output", default=None)
     parser.add_argument("--csv-output", default=None)
@@ -1188,7 +1482,25 @@ def main(argv: list[str] | None = None) -> int:
     days = None if args.days <= 0 else args.days
     if args.check:
         paths = discover_paths(Path(args.dir), args.file, days)
-        status, code, message = check_latest(paths, args.stale_minutes, args.now)
+        check_cfg = ReportConfig(
+            lanes=args.lanes,
+            nodes=args.nodes,
+            price_cny_per_kwh=args.price_cny_per_kwh,
+            hardware_amort_cny_per_day=args.hardware_amort_cny_per_day,
+            bench_fast_tps=args.bench_fast_tps,
+            bench_slow_tps=args.bench_slow_tps,
+            bench_decode_tps=args.bench_decode_tps,
+            hit_warn_pct=args.hit_warn_pct,
+            mom_warn_pct=args.mom_warn_pct,
+            idle_warn_pct=args.idle_warn_pct,
+            max_gap_seconds=args.max_gap_seconds,
+        )
+        status, code, message = check_latest(
+            paths, args.stale_minutes, args.now,
+            max_gap_seconds=args.max_gap_seconds,
+            gap_check_hours=args.gap_check_hours,
+            cfg=check_cfg,
+        )
         print(message)
         return code
 
@@ -1212,6 +1524,7 @@ def main(argv: list[str] | None = None) -> int:
         hit_warn_pct=args.hit_warn_pct,
         mom_warn_pct=args.mom_warn_pct,
         idle_warn_pct=args.idle_warn_pct,
+        max_gap_seconds=args.max_gap_seconds,
         since=since,
         until=until,
         days=days,

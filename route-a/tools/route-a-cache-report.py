@@ -37,6 +37,9 @@ DEFAULT_HIT_WARN_PCT = 85.0
 DEFAULT_KVCACHE_WARN_PCT = 70.0
 DEFAULT_KVCACHE_FAIL_PCT = 85.0
 DEFAULT_ETA_WARN_HOURS = 24.0
+DEFAULT_STALE_MINUTES = 15.0
+DEFAULT_MAX_GAP_SECONDS = 600.0  # 采集器 timer 间隔 5min，2× 间隔视为缺口
+DEFAULT_GAP_CHECK_HOURS = 24.0
 
 def dig(data: Any, *keys: str, default: Any = None) -> Any:
     """安全读取嵌套字典字段。"""
@@ -127,12 +130,15 @@ def filter_samples(
     return result
 
 
-def counter_delta(samples: list[dict[str, Any]], getter: Callable[[dict[str, Any]], float | None]) -> tuple[float, int]:
-    """对单调计数器求增量；遇到回退视为进程重启，计 1 次 reset 并跳过负增量。"""
+def counter_delta_events(
+    samples: list[dict[str, Any]],
+    getter: Callable[[dict[str, Any]], float | None],
+) -> tuple[float, list[int]]:
+    """单调计数器增量；回退视为进程重启：计入重启后首个累计值并记录回退样本下标。"""
     total = 0.0
-    resets = 0
+    reset_indices: list[int] = []
     prev: float | None = None
-    for sample in samples:
+    for index, sample in enumerate(samples):
         value = getter(sample)
         if value is None:
             continue
@@ -140,9 +146,49 @@ def counter_delta(samples: list[dict[str, Any]], getter: Callable[[dict[str, Any
             if value >= prev:
                 total += value - prev
             else:
-                resets += 1
+                reset_indices.append(index)
+                total += value
         prev = value
-    return total, resets
+    return total, reset_indices
+
+
+def counter_delta(samples: list[dict[str, Any]], getter: Callable[[dict[str, Any]], float | None]) -> tuple[float, int]:
+    """对单调计数器求增量；遇到回退视为进程重启，计入重启后首个累计值并计 1 次 reset。"""
+    total, reset_indices = counter_delta_events(samples, getter)
+    return total, len(reset_indices)
+
+
+def merged_reset_count(event_lists: Iterable[Iterable[int]]) -> int:
+    """多个同步回退的指标按样本下标并集计数，避免同一重启被重复累加。"""
+    merged: set[int] = set()
+    for events in event_lists:
+        merged.update(events)
+    return len(merged)
+
+
+def find_gaps(
+    samples: list[dict[str, Any]],
+    max_gap_seconds: float,
+    since: float | None = None,
+    until: float | None = None,
+) -> list[dict[str, float]]:
+    if max_gap_seconds <= 0:
+        return []
+    points: list[float] = []
+    for sample in samples:
+        epoch = as_float(sample.get("epoch"), 0.0) or 0.0
+        if since is not None and epoch < since:
+            continue
+        if until is not None and epoch > until:
+            continue
+        points.append(epoch)
+    points.sort()
+    gaps: list[dict[str, float]] = []
+    for t0, t1 in zip(points, points[1:]):
+        dt = t1 - t0
+        if dt > max_gap_seconds:
+            gaps.append({"start": t0, "end": t1, "seconds": dt})
+    return gaps
 
 
 def last_value(samples: list[dict[str, Any]], getter: Callable[[dict[str, Any]], float | None]) -> float | None:
@@ -198,6 +244,7 @@ def compute_report(
     kvcache_warn_pct: float = DEFAULT_KVCACHE_WARN_PCT,
     kvcache_fail_pct: float = DEFAULT_KVCACHE_FAIL_PCT,
     eta_warn_hours: float = DEFAULT_ETA_WARN_HOURS,
+    max_gap_seconds: float = DEFAULT_MAX_GAP_SECONDS,
 ) -> dict[str, Any]:
     warnings: list[dict[str, str]] = []
     errors = list(errors or [])
@@ -220,17 +267,23 @@ def compute_report(
     span_hours = max(0.0, (last_epoch - first_epoch) / 3600.0)
 
     # /metrics 计数增量
-    req_done_delta, req_resets = counter_delta(samples, lambda s: as_float(dig(s, "req", "done")))
-    prompt_delta, prompt_resets = counter_delta(samples, lambda s: as_float(dig(s, "tok", "prompt")))
-    cached_delta, cached_resets = counter_delta(samples, lambda s: as_float(dig(s, "tok", "cached")))
-    gen_delta, gen_resets = counter_delta(samples, lambda s: as_float(dig(s, "tok", "gen")))
-    pre_s_delta, pre_resets = counter_delta(samples, lambda s: as_float(dig(s, "hist", "pre_s")))
-    dec_s_delta, _ = counter_delta(samples, lambda s: as_float(dig(s, "hist", "dec_s")))
-    lat_s_delta, _ = counter_delta(samples, lambda s: as_float(dig(s, "hist", "lat_s")))
-    lat_n_delta, _ = counter_delta(samples, lambda s: as_float(dig(s, "hist", "lat_n")))
-    resets = sum([req_resets, prompt_resets, cached_resets, gen_resets, pre_resets])
-    if resets > 0:
-        warn("counter_reset", f"检测到计数器回退/引擎重启 {resets} 次，增量按正值累计")
+    req_done_delta, req_events = counter_delta_events(samples, lambda s: as_float(dig(s, "req", "done")))
+    prompt_delta, prompt_events = counter_delta_events(samples, lambda s: as_float(dig(s, "tok", "prompt")))
+    cached_delta, cached_events = counter_delta_events(samples, lambda s: as_float(dig(s, "tok", "cached")))
+    gen_delta, gen_events = counter_delta_events(samples, lambda s: as_float(dig(s, "tok", "gen")))
+    pre_s_delta, pre_events = counter_delta_events(samples, lambda s: as_float(dig(s, "hist", "pre_s")))
+    dec_s_delta, dec_events = counter_delta_events(samples, lambda s: as_float(dig(s, "hist", "dec_s")))
+    lat_s_delta, lat_events = counter_delta_events(samples, lambda s: as_float(dig(s, "hist", "lat_s")))
+    lat_n_delta, lat_n_events = counter_delta_events(samples, lambda s: as_float(dig(s, "hist", "lat_n")))
+
+    gaps = find_gaps(samples, max_gap_seconds)
+    gap_seconds = sum(gap["seconds"] for gap in gaps)
+    if gaps:
+        warn(
+            "telemetry_gap",
+            f"检测到 {len(gaps)} 个遥测缺口（>{max_gap_seconds:g}s，合计 {gap_seconds:.0f}s，"
+            f"最大 {max(gap['seconds'] for gap in gaps):.0f}s）",
+        )
 
     uncached_delta = max(0.0, prompt_delta - cached_delta)
     latest_prompt = last_value(samples, lambda s: as_float(dig(s, "tok", "prompt"))) or 0.0
@@ -263,6 +316,14 @@ def compute_report(
     ram_misses_delta, _ = counter_delta(samples, lambda s: as_float(dig(s, "cache", "misses")))
     ram_recalled_delta, _ = counter_delta(samples, lambda s: as_float(dig(s, "cache", "recalled")))
     ram_failed_delta, _ = counter_delta(samples, lambda s: as_float(dig(s, "cache", "failed")))
+    # 仅 /metrics 单调计数器参与 reset 次数并集；cache.* 来自日志解析，瞬态 logs_unavailable 会归零，
+    # 不能作为引擎重启判据。
+    resets = merged_reset_count([
+        req_events, prompt_events, cached_events, gen_events,
+        pre_events, dec_events, lat_events, lat_n_events,
+    ])
+    if resets > 0:
+        warn("counter_reset", f"检测到计数器回退/引擎重启 {resets} 次，增量按正值累计")
     ram_evicted_last = last_value(samples, lambda s: as_float(dig(s, "cache", "evicted")))
     ram_failed_last = last_value(samples, lambda s: as_float(dig(s, "cache", "failed")))
     ram_recalled_last = last_value(samples, lambda s: as_float(dig(s, "cache", "recalled")))
@@ -286,7 +347,9 @@ def compute_report(
     kv_count_net = kv_count_last - kv_count_first
     kv_bytes_net = kv_bytes_last - kv_bytes_first
     quota_bytes = prompt_disk_gib * GIB
-    target_warn_gib = (prompt_disk_gib * 0.8) if warn_gib is None else warn_gib
+    target_warn_gib = (
+        (prompt_disk_gib * kvcache_warn_pct / 100.0) if warn_gib is None else warn_gib
+    )
     warn_target_bytes = target_warn_gib * GIB
     kv_usage_pct = (kv_bytes_last / quota_bytes * 100.0) if quota_bytes > 0 else 0.0
 
@@ -517,6 +580,11 @@ def compute_report(
         "first_epoch": first_epoch,
         "last_epoch": last_epoch,
         "span_hours": span_hours,
+        "resets": resets,
+        "gap_count": len(gaps),
+        "gap_seconds": gap_seconds,
+        "max_gap_seconds_observed": max((gap["seconds"] for gap in gaps), default=0.0),
+        "gaps": gaps,
         "request_delta": request_delta,
         "prompt_delta": prompt_delta,
         "cached_delta": cached_delta,
@@ -582,6 +650,13 @@ def compute_report(
         "options": options,
         "bench": {"fast_tps": bench_fast_tps, "slow_tps": bench_slow_tps, "bytes_per_token": bytes_per_token},
         "host": {"mem_avail_mib": latest_mem, "swap_used_mib": latest_swap, "psi_some10": latest_psi},
+        "thresholds": {
+            "hit_warn_pct": hit_warn_pct,
+            "kvcache_warn_pct": kvcache_warn_pct,
+            "kvcache_fail_pct": kvcache_fail_pct,
+            "eta_warn_hours": eta_warn_hours,
+            "max_gap_seconds": max_gap_seconds,
+        },
     }
 
 
@@ -602,6 +677,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     add(f"- 状态：**{report['status']}**")
     add(f"- 样本：{report['samples']} 条，窗口 {epoch_to_utc(report['first_epoch'])} → {epoch_to_utc(report['last_epoch'])}（{report['span_hours']:.2f} h）")
     add(f"- 口径：/metrics histogram count 为完成请求；命中率按窗口增量计算（无增量时用累计值；本次 basis={report['hit_ratio_basis']}）")
+    if report.get("gap_count"):
+        add(f"- 遥测缺口：{report['gap_count']} 个（合计 {report['gap_seconds']:.0f}s，最大 {report['max_gap_seconds_observed']:.0f}s）")
     add("")
     if report["warnings"]:
         add("## 阈值告警")
@@ -622,7 +699,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     add(f"| prompt tokens（增量） | {report['prompt_delta']:.0f} | /metrics prompt_tokens_total |")
     add(f"| cached tokens（增量） | {report['cached_delta']:.0f} | /metrics prompt_tokens_cached_total |")
     add(f"| uncached tokens（增量） | {report['uncached_delta']:.0f} | prompt - cached |")
-    add(f"| 缓存命中率 | {as_num_text(hit)}% | 阈值 <85% WARN |")
+    add(f"| 缓存命中率 | {as_num_text(hit)}% | 阈值 <{report['thresholds']['hit_warn_pct']:g}% WARN |")
     add(f"| 累计命中率（最新） | {as_num_text((report['latest_cached_total'] / report['latest_prompt_total'] * 100.0) if report['latest_prompt_total'] > 0 else None)}% | 累计 cached/prompt |")
     add(f"| 每请求 prompt tokens | {as_num_text(report['per_request_prompt'], 1)} | 窗口增量（无增量回退累计/完成） |")
     add(f"| 每请求 cached tokens | {as_num_text(report['per_request_cached'], 1)} | 窗口增量 |")
@@ -663,7 +740,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     add(f"| 文件时间口径增量 | {as_num_text(eta['file_rate_gib_h'])} GiB/h | kv.newest mtime 推进 {as_num_text(eta['file_time_span_hours'], 2)} h；与采样窗口口径并列，差异来自文件实际落盘时段 |")
     add(f"| 近 1h 增量 | {as_num_text(eta['recent_rate_gib_h'])} GiB/h | 最近 1h 区间 |")
     add(f"| 峰值区间增量 | {as_num_text(eta['peak_rate_gib_h'])} GiB/h | 相邻样本最大正向速率 |")
-    add(f"| 配额占用 | {kv['usage_pct']:.2f}% of {kv['quota_gib']:g} GiB | ≥70% WARN，≥85% FAIL |")
+    add(f"| 配额占用 | {kv['usage_pct']:.2f}% of {kv['quota_gib']:g} GiB | ≥{report['thresholds']['kvcache_warn_pct']:g}% WARN，≥{report['thresholds']['kvcache_fail_pct']:g}% FAIL |")
     add(f"| 到 {eta['warn_target_gib']:.0f} GiB ETA（平均/近1h/峰值） | {fmt_eta(eta['to_warn']['avg'])} / {fmt_eta(eta['to_warn']['recent'])} / {fmt_eta(eta['to_warn']['peak'])} | 剩余 {eta['to_warn']['avg']['remaining_gib']:.2f} GiB |")
     add(f"| 到 {eta['quota_gib']:.0f} GiB ETA（平均/近1h/峰值） | {fmt_eta(eta['to_quota']['avg'])} / {fmt_eta(eta['to_quota']['recent'])} / {fmt_eta(eta['to_quota']['peak'])} | 剩余 {eta['to_quota']['avg']['remaining_gib']:.2f} GiB |")
     add(f"| 文件时间口径 ETA（到 {eta['warn_target_gib']:.0f} / {eta['quota_gib']:.0f} GiB） | {fmt_eta(eta['to_warn_file'])} / {fmt_eta(eta['to_quota_file'])} | newest mtime 速率 {as_num_text(eta['file_rate_gib_h'])} GiB/h，跨度 {as_num_text(eta['file_time_span_hours'], 2)} h |")
@@ -735,6 +812,9 @@ def report_csv_rows(report: dict[str, Any]) -> list[dict[str, str]]:
     add("meta", "span_hours", report["span_hours"], "h", "")
     add("meta", "first_epoch", report["first_epoch"], "epoch", epoch_to_utc(report["first_epoch"]))
     add("meta", "last_epoch", report["last_epoch"], "epoch", epoch_to_utc(report["last_epoch"]))
+    add("meta", "resets", report["resets"], "", "")
+    add("meta", "gap_count", report["gap_count"], "intervals", "")
+    add("meta", "gap_seconds", report["gap_seconds"], "s", "")
     add("metrics", "requests_delta", report["request_delta"], "requests", "latency histogram count")
     add("metrics", "prompt_tokens_delta", report["prompt_delta"], "tokens", "")
     add("metrics", "cached_tokens_delta", report["cached_delta"], "tokens", "")
@@ -822,6 +902,67 @@ def write_text_safely(path: Path, text: str) -> None:
         raise
 
 
+def check_latest(
+    paths: list[Path],
+    stale_minutes: float,
+    now_epoch: float | None,
+    *,
+    max_gap_seconds: float = DEFAULT_MAX_GAP_SECONDS,
+    gap_check_hours: float = DEFAULT_GAP_CHECK_HOURS,
+    report_kwargs: dict[str, Any] | None = None,
+) -> tuple[str, int, str]:
+    if not paths:
+        return "FAIL", 2, "FAIL check: no cache-history JSONL found"
+    samples, errors = load_samples(paths)
+    if not samples:
+        return "FAIL", 2, f"FAIL check: no valid samples (errors={len(errors)})"
+    last = samples[-1]
+    epoch = as_float(last.get("epoch"), 0.0) or 0.0
+    now = now_epoch if now_epoch is not None else datetime.now(tz=timezone.utc).timestamp()
+    age_min = (now - epoch) / 60.0
+    window_since = (now - gap_check_hours * 3600.0) if gap_check_hours > 0 else None
+    gaps = find_gaps(samples, max_gap_seconds, since=window_since, until=now)
+    recent = filter_samples(samples, window_since, now, None)
+
+    threshold_codes: list[str] = []
+    threshold_status = "PASS"
+    if len(recent) >= 2:
+        kwargs = dict(report_kwargs or {})
+        kwargs["max_gap_seconds"] = max_gap_seconds
+        report = compute_report(recent, **kwargs)
+        threshold_codes = [f"{item['code']}:{item['severity']}" for item in report["warnings"]]
+        threshold_status = report["status"]
+
+    detail_parts = [
+        f"samples={len(samples)}",
+        f"last={epoch_to_utc(epoch)}",
+        f"age={age_min:.1f}min",
+        f"status={last.get('status', '?')}",
+        f"errors={len(errors)}",
+    ]
+    if gaps:
+        gap_total = sum(gap["seconds"] for gap in gaps)
+        gap_max = max(gap["seconds"] for gap in gaps)
+        detail_parts.append(f"gaps={len(gaps)} gap_total_s={gap_total:.0f} gap_max_s={gap_max:.0f}")
+    if threshold_codes:
+        detail_parts.append("thresholds=[" + ",".join(threshold_codes) + "]")
+    detail = " ".join(detail_parts)
+
+    if threshold_status == "FAIL":
+        return "FAIL", 2, f"FAIL check: threshold FAIL {detail}"
+    if age_min > stale_minutes:
+        return "WARN", 1, f"WARN check: stale sample (age {age_min:.1f}min > {stale_minutes:g}min) {detail}"
+    if age_min < -5.0:
+        return "WARN", 1, f"WARN check: sample timestamp in the future {detail}"
+    if gaps:
+        return "WARN", 1, f"WARN check: telemetry gap detected {detail}"
+    if errors:
+        return "WARN", 1, f"WARN check: {detail}"
+    if threshold_status == "WARN":
+        return "WARN", 1, f"WARN check: threshold WARN {detail}"
+    return "PASS", 0, f"PASS check: {detail}"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="route-a prompt cache ROI report (read-only)")
     parser.add_argument("--dir", default=os.environ.get("CACHE_HISTORY_DIR", DEFAULT_CACHE_HISTORY_DIR))
@@ -839,7 +980,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bench-slow-tps", type=float, default=DEFAULT_BENCH_SLOW_TPS)
     parser.add_argument("--bytes-per-token", type=float, default=DEFAULT_BYTES_PER_TOKEN)
     parser.add_argument("--hit-warn-pct", type=float, default=DEFAULT_HIT_WARN_PCT)
+    parser.add_argument("--kvcache-warn-pct", type=float,
+                        default=float(os.environ.get("KVCACHE_WARN_PCT", DEFAULT_KVCACHE_WARN_PCT)))
+    parser.add_argument("--kvcache-fail-pct", type=float,
+                        default=float(os.environ.get("KVCACHE_FAIL_PCT", DEFAULT_KVCACHE_FAIL_PCT)))
     parser.add_argument("--eta-warn-hours", type=float, default=DEFAULT_ETA_WARN_HOURS)
+    parser.add_argument("--max-gap-seconds", type=float, default=DEFAULT_MAX_GAP_SECONDS,
+                        help="相邻样本间隔超过该值视为遥测缺口（<=0 禁用）")
+    parser.add_argument("--gap-check-hours", type=float, default=DEFAULT_GAP_CHECK_HOURS,
+                        help="--check 模式的缺口/阈值扫描窗口（小时）")
+    parser.add_argument("--stale-minutes", type=float, default=DEFAULT_STALE_MINUTES,
+                        help="--check 模式最新样本允许的最大年龄（分钟）")
+    parser.add_argument("--now", type=float, default=None, help="check 模式下的当前 epoch（测试用）")
+    parser.add_argument("--check", action="store_true", help="检查缓存历史新鲜度/缺口/阈值")
     parser.add_argument("--self-test", action="store_true")
     return parser
 
@@ -896,6 +1049,87 @@ def synthetic_samples() -> list[dict[str, Any]]:
     return [base, end_row]
 
 
+def synthetic_healthy_samples() -> list[dict[str, Any]]:
+    """2 个相隔 300s（正常采集间隔）的健康样本，用于 --check PASS 与阈值边界测试。"""
+    start = 1798130000.0
+    end = start + 300.0
+
+    def make_row(epoch: float, values: dict[str, float]) -> dict[str, Any]:
+        return {
+            "ts": datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+            "epoch": epoch,
+            "req": {"done": values["done"], "ok": values["done"], "c4": 0, "c5": 0,
+                    "unauth": values["done"] // 2, "running": 0, "waiting": 0},
+            "tok": {"prompt": values["prompt"], "cached": values["cached"], "gen": values["gen"]},
+            "hist": {
+                "lat_n": values["done"], "lat_s": values["lat_s"],
+                "pre_n": values["done"], "pre_s": values["pre_s"],
+                "dec_n": values["done"], "dec_s": values["dec_s"],
+                "ttft_n": values["done"], "ttft_s": values["ttft_s"],
+            },
+            "cache": {
+                "known": 1, "states": values["states"], "held_mib": values["held_mib"],
+                "spare_mib": values["spare_mib"], "budget_mib": 2048,
+                "hits": values["hits"], "misses": values["misses"], "evicted": 0,
+                "refused": 0, "failed": 0, "recalled": 0, "recall_failed": 0,
+            },
+            "disk": {"restoring_n": 0, "restoring_tok": 0, "failed_n": 0},
+            "kv": {"count": values["count"], "bytes": values["bytes"],
+                   "newest": epoch, "oldest": start - 100},
+            "host": {"mem_avail_mib": 28000.0, "swap_used_mib": 5000.0,
+                     "psi_some10": 0.05, "psi_full10": 0.01, "load1": 1.0},
+        }
+
+    base_values = {
+        "done": 100, "prompt": 1_000_000, "cached": 900_000, "gen": 10_000,
+        "lat_s": 200.0, "pre_s": 50.0, "dec_s": 100.0, "ttft_s": 20.0,
+        "states": 310, "held_mib": 2000, "spare_mib": 48, "hits": 1000, "misses": 100,
+        "count": 100, "bytes": 2 * GIB,
+    }
+    end_values = {
+        "done": 105, "prompt": 1_100_000, "cached": 990_000, "gen": 11_000,
+        "lat_s": 210.0, "pre_s": 52.5, "dec_s": 105.0, "ttft_s": 21.0,
+        "states": 315, "held_mib": 2020, "spare_mib": 28, "hits": 1010, "misses": 101,
+        "count": 101, "bytes": 2 * GIB + 100 * MIB,
+    }
+    return [make_row(start, base_values), make_row(end, end_values)]
+
+
+def synthetic_reset_samples() -> list[dict[str, Any]]:
+    """4 个样本：第 3 个样本计数器整体回退（模拟引擎重启），重启后首个累计值应计入。"""
+    base = 1798110000.0
+    rows = (
+        (10, 1000, 800, 100, 10.0, 20.0, 40.0, 10, 100, 10, 0),
+        (14, 1400, 1120, 140, 14.0, 28.0, 56.0, 14, 110, 12, 1),
+        (3, 300, 240, 30, 3.0, 6.0, 12.0, 3, 5, 1, 0),
+        (5, 500, 400, 50, 5.0, 10.0, 20.0, 5, 7, 2, 1),
+    )
+    samples: list[dict[str, Any]] = []
+    for index, (done, prompt, cached, gen, pre_s, dec_s, lat_s, lat_n, hits, misses, evicted) in enumerate(rows):
+        epoch = base + index * 60.0
+        samples.append({
+            "ts": datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+            "epoch": epoch,
+            "req": {"done": done, "ok": done, "c4": 0, "c5": 0, "unauth": 0, "running": 0, "waiting": 0},
+            "tok": {"prompt": prompt, "cached": cached, "gen": gen},
+            "hist": {
+                "lat_n": lat_n, "lat_s": lat_s, "pre_n": done, "pre_s": pre_s,
+                "dec_n": done, "dec_s": dec_s, "ttft_n": done, "ttft_s": 0.0,
+            },
+            "cache": {
+                "known": 1, "states": 310, "held_mib": 2000, "spare_mib": 48, "budget_mib": 2048,
+                "hits": hits, "misses": misses, "evicted": evicted, "refused": 0,
+                "failed": 0, "recalled": 0, "recall_failed": 0,
+            },
+            "disk": {"restoring_n": 0, "restoring_tok": 0, "failed_n": 0},
+            "kv": {"count": 10 + index, "bytes": 2 * GIB + index * 100 * MIB,
+                   "newest": epoch, "oldest": base},
+            "host": {"mem_avail_mib": 28000.0, "swap_used_mib": 5000.0,
+                     "psi_some10": 0.10, "psi_full10": 0.02, "load1": 1.2},
+        })
+    return samples
+
+
 def self_test() -> int:
     samples = synthetic_samples()
     report = compute_report(samples, prompt_disk_gib=200.0, prompt_cache_gib=2.0)
@@ -916,6 +1150,11 @@ def self_test() -> int:
     assert report["restoring"]["tokens"] == 917504
     assert len(report["options"]) == 3
     assert len(report["hourly"]) >= 1
+    assert report["gap_count"] == 1 and abs(report["gap_seconds"] - 21600.0) < 1e-6
+    assert any(w["code"] == "telemetry_gap" for w in report["warnings"]), report["warnings"]
+    assert report["thresholds"]["kvcache_warn_pct"] == 70.0
+    assert report["thresholds"]["kvcache_fail_pct"] == 85.0
+    assert abs(report["eta"]["warn_target_gib"] - 140.0) < 1e-6
     md = render_markdown(report)
     for needle in ("缓存命中率", "保留现状", "降配", "调大 RAM 缓存", "ETA", "每 GiB", "文件时间口径"):
         assert needle in md, needle
@@ -956,7 +1195,42 @@ def self_test() -> int:
     empty_report = compute_report([])
     assert empty_report["status"] == "FAIL" and empty_report["exit_code"] == 2
 
+    # counter 回退：重启后首个累计值计入，多指标同步回退只计 1 次 reset
+    total, resets = counter_delta(
+        [{"v": 10}, {"v": 14}, {"v": 3}, {"v": 5}],
+        lambda row: as_float(row.get("v")),
+    )
+    assert abs(total - 9.0) < 1e-6 and resets == 1, (total, resets)
+    reset_report = compute_report(synthetic_reset_samples(), prompt_disk_gib=200.0, prompt_cache_gib=2.0)
+    assert abs(reset_report["request_delta"] - 9.0) < 1e-6, reset_report["request_delta"]  # 4 + 3 + 2
+    assert abs(reset_report["prompt_delta"] - 900.0) < 1e-6, reset_report["prompt_delta"]
+    assert abs(reset_report["cached_delta"] - 720.0) < 1e-6, reset_report["cached_delta"]
+    assert abs(reset_report["gen_delta"] - 90.0) < 1e-6, reset_report["gen_delta"]
+    assert abs(reset_report["pre_s_delta"] - 9.0) < 1e-6, reset_report["pre_s_delta"]
+    assert abs(reset_report["lat_s_delta"] - 36.0) < 1e-6, reset_report["lat_s_delta"]
+    assert reset_report["resets"] == 1, reset_report["resets"]
+    assert any(w["code"] == "counter_reset" for w in reset_report["warnings"]), reset_report["warnings"]
+
+    # kvcache 阈值边界：70% WARN / 85% FAIL
+    def run_kv_boundary(bytes_value: int) -> dict[str, Any]:
+        boundary = synthetic_healthy_samples()
+        boundary[1]["kv"]["bytes"] = bytes_value
+        return compute_report(boundary, prompt_disk_gib=200.0, prompt_cache_gib=2.0)
+
+    below_warn = run_kv_boundary(int(140 * GIB) - 1024)
+    assert not {w["code"] for w in below_warn["warnings"]} & {"kvcache_usage_warn", "kvcache_usage_fail"}
+    at_warn = run_kv_boundary(int(140 * GIB))
+    warn_codes = {w["code"] for w in at_warn["warnings"]}
+    assert "kvcache_usage_warn" in warn_codes and "kvcache_usage_fail" not in warn_codes, warn_codes
+    below_fail = run_kv_boundary(int(170 * GIB) - 1024)
+    below_fail_codes = {w["code"] for w in below_fail["warnings"]}
+    assert "kvcache_usage_warn" in below_fail_codes and "kvcache_usage_fail" not in below_fail_codes, below_fail_codes
+    at_fail = run_kv_boundary(int(170 * GIB))
+    assert any(w["code"] == "kvcache_usage_fail" for w in at_fail["warnings"]), at_fail["warnings"]
+    assert at_fail["status"] == "FAIL" and at_fail["exit_code"] == 2
+
     # 文件读写与日期筛选
+    healthy = synthetic_healthy_samples()
     with tempfile.TemporaryDirectory(prefix="dsv41-cache-report-test.") as tmp:
         path = Path(tmp) / "20261224.jsonl"
         path.write_text("\n".join(json.dumps(r) for r in samples) + "\n", encoding="utf-8")
@@ -967,7 +1241,35 @@ def self_test() -> int:
         report_file = compute_report(loaded, errors=errors)
         assert report_file["samples"] == 2
 
-    print("PASS self-test: cache report computations, thresholds, markdown/csv and JSONL loading verified")
+        # --check：健康样本 PASS，过期 WARN，缺失 FAIL，缺口 WARN
+        healthy_path = Path(tmp) / "20261225.jsonl"
+        healthy_path.write_text("\n".join(json.dumps(r) for r in healthy) + "\n", encoding="utf-8")
+        healthy_end = healthy[-1]["epoch"]
+        base_report = compute_report(healthy, prompt_disk_gib=200.0, prompt_cache_gib=2.0)
+        assert base_report["status"] == "PASS", base_report["warnings"]
+        status, code, msg = check_latest([healthy_path], 15.0, healthy_end + 60.0)
+        assert status == "PASS" and code == 0, msg
+        status, code, msg = check_latest([healthy_path], 15.0, healthy_end + 3600.0)
+        assert status == "WARN" and code == 1, msg
+        status, code, msg = check_latest([healthy_path], 15.0, healthy_end + 60.0,
+                                         max_gap_seconds=120.0, gap_check_hours=24.0)
+        assert status == "WARN" and code == 1 and "gap" in msg.lower(), msg
+        # --check 阈值检测：kvcache 85% -> FAIL/2
+        fail_samples = synthetic_healthy_samples()
+        fail_samples[1]["kv"]["bytes"] = int(170 * GIB)
+        fail_path = Path(tmp) / "20261225-kvfail.jsonl"
+        fail_path.write_text("\n".join(json.dumps(r) for r in fail_samples) + "\n", encoding="utf-8")
+        fail_end = fail_samples[-1]["epoch"]
+        status, code, msg = check_latest(
+            [fail_path], 15.0, fail_end + 60.0,
+            report_kwargs={"prompt_disk_gib": 200.0, "prompt_cache_gib": 2.0},
+        )
+        assert status == "FAIL" and code == 2 and "kvcache_usage_fail" in msg, msg
+        status, code, msg = check_latest([], 15.0, healthy_end)
+        assert status == "FAIL" and code == 2, msg
+
+    print("PASS self-test: cache report computations, counter reset, kvcache thresholds, "
+          "telemetry gaps, check mode, markdown/csv and JSONL loading verified")
     return 0
 
 
@@ -982,6 +1284,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return self_test()
 
+    report_kwargs = {
+        "prompt_disk_gib": args.prompt_disk_gib,
+        "prompt_cache_gib": args.prompt_cache_gib,
+        "warn_gib": args.warn_gib,
+        "bench_fast_tps": args.bench_fast_tps,
+        "bench_slow_tps": args.bench_slow_tps,
+        "bytes_per_token": args.bytes_per_token,
+        "hit_warn_pct": args.hit_warn_pct,
+        "kvcache_warn_pct": args.kvcache_warn_pct,
+        "kvcache_fail_pct": args.kvcache_fail_pct,
+        "eta_warn_hours": args.eta_warn_hours,
+        "max_gap_seconds": args.max_gap_seconds,
+    }
+    if args.check:
+        paths = discover_paths(Path(args.dir), args.file, args.days if args.days > 0 else None)
+        status, code, message = check_latest(
+            paths, args.stale_minutes, args.now,
+            max_gap_seconds=args.max_gap_seconds,
+            gap_check_hours=args.gap_check_hours,
+            report_kwargs=report_kwargs,
+        )
+        print(message)
+        return code
+
     try:
         since = parse_since_until(args.since)
         until = parse_since_until(args.until)
@@ -991,18 +1317,7 @@ def main(argv: list[str] | None = None) -> int:
     paths = discover_paths(Path(args.dir), args.file, args.days if args.days > 0 else None)
     samples, errors = load_samples(paths)
     samples = filter_samples(samples, since, until, args.days if args.days > 0 else None)
-    report = compute_report(
-        samples,
-        errors=errors,
-        prompt_disk_gib=args.prompt_disk_gib,
-        prompt_cache_gib=args.prompt_cache_gib,
-        warn_gib=args.warn_gib,
-        bench_fast_tps=args.bench_fast_tps,
-        bench_slow_tps=args.bench_slow_tps,
-        bytes_per_token=args.bytes_per_token,
-        hit_warn_pct=args.hit_warn_pct,
-        eta_warn_hours=args.eta_warn_hours,
-    )
+    report = compute_report(samples, errors=errors, **report_kwargs)
     if not samples:
         report["warnings"][0]["message"] = f"未找到可用样本（dir={args.dir}, files={len(paths)}）"
 

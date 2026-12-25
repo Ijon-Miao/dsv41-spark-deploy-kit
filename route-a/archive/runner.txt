@@ -1,0 +1,1 @@
+sh /tmp/route-a-upload/finalize-remote.txt

@@ -616,11 +616,12 @@ head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 > "$tmp"
 chmod 0600 "$tmp"
 mv -f "$tmp" /run/dsv41-flash/api-key
 trap - EXIT
-printf 'dsv41-flash API KEY: %s\n' "$(cat /run/dsv41-flash/api-key)"
 ```
 
 32 random bytes → SHA-256 → 64 lowercase hex, on tmpfs, `0600`, gone at power-off.
-Every start creates a new key.
+The generator never prints the key; read `/run/dsv41-flash/api-key` locally (root, `0600`) when you need it.
+Rotate deliberately (run the generator and restart) rather than rotating on every restart; a plain
+restart reuses the existing key so clients keep working.
 
 ### 8.3 `start.sh` changes
 
@@ -667,17 +668,18 @@ if smoke=$(api_curl -s --max-time 300 ...
 
 ```ini
 [Service]
-ExecStartPre=/root/dsv41-flash/scripts/gen-api-key.sh
-ExecStartPost=/bin/sh -c 'echo; echo "dsv41-flash API KEY: $(cat /run/dsv41-flash/api-key)"'
+# Create the API key only when the file is absent; never rotate on a plain restart and
+# never print the key to stdout or the journal.
+ExecStartPre=/bin/sh -c '[ -s /run/dsv41-flash/api-key ] || /root/dsv41-flash/scripts/gen-api-key.sh'
 ```
 
-`ExecStartPost` prints the key just before systemd's `Finished`, so
-`systemctl status dsv41-flash.service` shows it in the default 10-line tail.
+Do **not** add an `ExecStartPost` that echoes the key: `systemctl status` / `journalctl`
+would retain this boot's key in the journal. Read `/run/dsv41-flash/api-key` directly on the
+head node (root, `0600`) when you need it.
 
 ### 8.5 Verify
 
 ```bash
-systemctl status dsv41-flash.service | grep 'API KEY'
 stat -c '%a %U:%G %s' /run/dsv41-flash/api-key
 
 K=$(cat /run/dsv41-flash/api-key)
@@ -866,8 +868,8 @@ about 183 vision tokens.
 - [ ] Short chat returns `391`
 - [ ] Red image returns `Red`
 - [ ] `/metrics` without key `200`
-- [ ] `systemctl status` shows `dsv41-flash API KEY: <64hex>`
-- [ ] Cold start rotates the key and becomes ready within one minute
+- [ ] `/run/dsv41-flash/api-key` exists, mode `600`, and `systemctl status` / journal do not contain the key
+- [ ] Cold start reuses the persisted key (rotate only deliberately) and becomes ready within one minute
 - [ ] `systemctl --failed` is empty
 
 ---
@@ -883,10 +885,10 @@ about 183 vision tokens.
 | `scripts/local.sh` | site-specific addresses/paths |
 | `scripts/nodes.sh` | ring discovery, image push, local sync |
 | `scripts/prepare.sh` | eight preparation stages |
-| `scripts/gen-api-key.sh` | per-start key generator |
+| `scripts/gen-api-key.sh` | API key generator (silent; no key echo) |
 | `systemd/dsv41-flash.service` | autostart unit |
 | `systemd/10-ring.conf` | `HOME` + ring addresses |
-| `systemd/20-api-key.conf` | key generation/printing |
+| `systemd/20-api-key.conf` | key creation-if-absent (no rotation/echo) |
 | `/usr/local/sbin/dsv41-fabric-routes.sh` | cross-hop routes |
 | `/run/dsv41-flash/api-key` | current key (tmpfs, 0600) |
 | `/models/hf` | HF cache view |
@@ -899,8 +901,7 @@ about 183 vision tokens.
 systemctl status dsv41-flash.service
 docker ps --filter name=dsv41-flash-tf
 
-# key
-systemctl status dsv41-flash.service | grep 'API KEY'
+# key (read the 0600 file on the head; never print it to shared logs)
 cat /run/dsv41-flash/api-key
 
 # logs

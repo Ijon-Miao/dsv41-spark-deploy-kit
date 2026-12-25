@@ -1,0 +1,167 @@
+--- a/start.sh
++++ b/start.sh
+@@ -1,17 +1,17 @@
+ #!/usr/bin/env bash
+ # -----------------------------------------------------------------------------
+-# start.sh — start the 4-Spark TP4 1214 service with TensorFold's native engine.
++# start.sh — start the 4-Spark TP4 1214 service with TensorFold's native engine
++# and the route-a NVMe prompt cache patch (isolated under /root/route-a-1214).
+ #
+-# Runs scripts/prepare.sh when the image, checkpoint, weight files, kit or worker
+-# layout is not ready, starts ranks 3, 2 and 1 on the workers, then rank 0 here
+-# (which serves the OpenAI-compatible API on port 8888), waits for the API, and
+-# runs one smoke completion.
++# Uses the existing 1214-Uncensored image and checkpoint unchanged; only the
++# patched tensorfold binaries under $ENGINE_BIN_DIR are mounted read-only at
++# /opt/tensorfold, and $PROMPT_DISK_HOST_DIR is bind-mounted read-write at
++# $PROMPT_DISK_DIR for the 4 ranks' local NVMe prompt snapshots.
+ #
+ # Usage:
+ #   ./start.sh [restart] [extra tensorfold-native serve args]
+ #   DRY_RUN=1 ./start.sh        print the discovered links and docker commands
+-#   PREPARE=1 ./start.sh        force scripts/prepare.sh before starting
+-#   PREPARE=0 ./start.sh        skip preparation
++#   PREPARE=0 ./start.sh        always used: preparation is disabled here
+ #
+ # Settings come from the environment, scripts/local.sh or ./.env; defaults and
+ # notes are in scripts/config.sh. Stop the service with ./stop.sh.
+@@ -23,7 +23,7 @@
+ source ./scripts/config.sh
+ source ./scripts/nodes.sh
+ 
+-readonly DEFAULT_WAIT_TIMEOUT=2400
++readonly DEFAULT_WAIT_TIMEOUT=600
+ readonly STEP_COUNT=5
+ readonly MIN_AVAILABLE_GIB=100
+ readonly READY_POLL_SECONDS=5
+@@ -103,6 +103,11 @@
+   [[ "$ENGRAM_CACHE_MIB" =~ ^[0-9]+$ ]] || die "ENGRAM_CACHE_MIB is a count of MiB, not $ENGRAM_CACHE_MIB"
+   [[ "$ENGRAM_INSTREAM" == 0 || ( "$ENGRAM_PACKED" == 1 && "$ENGRAM_AIO" == 1 ) ]] ||
+     die "ENGRAM_INSTREAM=1 needs ENGRAM_PACKED=1 and ENGRAM_AIO=1"
++  [[ -n "${ENGINE_BIN_DIR:-}" ]] || die "ENGINE_BIN_DIR is not set (scripts/local.sh)"
++  [[ -n "${PROMPT_DISK_HOST_DIR:-}" ]] || die "PROMPT_DISK_HOST_DIR is not set (scripts/local.sh)"
++  [[ -n "${PROMPT_DISK_DIR:-}" ]] || die "PROMPT_DISK_DIR is not set (scripts/local.sh)"
++  [[ "${PROMPT_DISK_GIB:-}" =~ ^[1-9][0-9]*$ ]] || die "PROMPT_DISK_GIB is a positive GiB count, not ${PROMPT_DISK_GIB:-}"
++  [[ -n "${PROMPT_DISK_TAG:-}" ]] || die "PROMPT_DISK_TAG is not set (scripts/local.sh)"
+ }
+ 
+ # Set terminal colour variables and print the banner/title.
+@@ -125,8 +130,8 @@
+   echo
+   banner
+   printf '\n%s  Mia'"'"'s TensorFold Start Script%s\n' "$M" "$R"
+-  printf '%s  %s · 4 x DGX Spark · %s at once · %s-token window · %s · port %s%s\n\n' \
+-    "$D" "$MODEL_ID" "$PARALLEL" "$CONTEXT" "$MODEL_FORMAT" "$PORT" "$R"
++  printf '%s  %s · 4 x DGX Spark · %s at once · %s-token window · %s · port %s · route-a disk %s GiB%s\n\n' \
++    "$D" "$MODEL_ID" "$PARALLEL" "$CONTEXT" "$MODEL_FORMAT" "$PORT" "$PROMPT_DISK_GIB" "$R"
+ }
+ 
+ # Print one numbered step heading.
+@@ -165,12 +170,9 @@
+   done
+ }
+ 
+-# Ensure the API key file exists and load it into SERVICE_KEY.
++# Ensure the existing shared API key file is readable; never generate or rotate it.
+ ensure_api_key() {
+-  if [[ ! -r "$API_KEY_FILE" ]]; then
+-    "$SCRIPT_DIR/scripts/gen-api-key.sh" >/dev/null
+-  fi
+-  [[ -r "$API_KEY_FILE" ]] || die "cannot read API key file: $API_KEY_FILE"
++  [[ -r "$API_KEY_FILE" ]] || die "cannot read API key file: $API_KEY_FILE (refusing to generate or rotate it; start the original 1214-Uncensored service first)"
+   SERVICE_KEY="$(cat "$API_KEY_FILE")"
+   [[ -n "$SERVICE_KEY" ]] || die "API key file is empty: $API_KEY_FILE"
+ }
+@@ -183,33 +185,19 @@
+   fi
+ }
+ 
+-# Step 1: run prepare.sh when the prepared marker is stale, then check the image.
++# Step 1: verify the existing image, route-a engine artifacts and prompt disk directory.
+ prepare_environment() {
+-  local prepared_state_value
++  local path
+ 
+-  step 1 "Setup: image, checkpoint, weight files and kit on spark1; NFS volumes on the workers"
+-  need_prepare=0
+-  case "${PREPARE:-auto}" in
+-    1) need_prepare=1 ;;
+-    0) ;;
+-    *)
+-      # Computed separately so a failure inside $(...) cannot look like an empty marker.
+-      prepared_state_value="$(prepared_state)" || die "cannot tell whether the setup is ready: see the error above"
+-      [[ "$prepared_state_value" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || need_prepare=1
+-      ;;
+-  esac
+-  if (( need_prepare )); then
+-    if (( DRY )); then
+-      log "DRY_RUN: scripts/prepare.sh would run now (not ready yet)"
+-    else
+-      log "Not ready yet: running scripts/prepare.sh (the first time this builds the image, downloads $MODEL_SIZE and writes four ~80 GB weight files)"
+-      ./scripts/prepare.sh
+-    fi
+-  else
+-    log "Ready: $IMAGE, $MODEL_ID @ $(snapshot_rev | cut -c1-8), its weight files and kit"
+-  fi
+-  docker image inspect "$IMAGE" >/dev/null 2>&1 || (( DRY )) || die "image $IMAGE missing: scripts/prepare.sh did not build it"
++  step 1 "Setup: existing 1214-Uncensored image, route-a engine artifacts and prompt disk directory"
++  [[ -d "$ENGINE_BIN_DIR" ]] || die "route-a engine directory missing: $ENGINE_BIN_DIR"
++  for path in "$ENGINE_BIN_DIR/native/bin/tensorfold-native" "$ENGINE_BIN_DIR/bin/tf-dsv41-lanes" "$ENGINE_BIN_DIR/lib/libtfgrammar.so"; do
++    [[ -r "$path" ]] || die "route-a engine artifact missing: $path"
++  done
++  [[ -d "$PROMPT_DISK_HOST_DIR" ]] || die "prompt disk directory missing: $PROMPT_DISK_HOST_DIR"
++  docker image inspect "$IMAGE" >/dev/null 2>&1 || (( DRY )) || die "image $IMAGE missing: route-a uses the existing 1214-Uncensored image"
+   MODEL_ARG="$(model_in_container)"
++  log "Ready: $IMAGE + route-a engine under $ENGINE_BIN_DIR; checkpoint $MODEL_ID @ $(snapshot_rev | cut -c1-8); prompt disk $PROMPT_DISK_HOST_DIR -> $PROMPT_DISK_DIR ($PROMPT_DISK_GIB GiB, tag $PROMPT_DISK_TAG)"
+ }
+ 
+ # Step 2: detect links, stop stale containers, check port and free memory.
+@@ -276,6 +264,11 @@
+     ENGINE_ENV+=("$variable_name=${!variable_name}")
+   done < <(env | grep -E '^(TENSORFOLD|TF_DS|TF_SSE)_[A-Z0-9_]+=' |
+     grep -vE '^TF_DS_(2D_GU|2D_ORDER|ROUND_ROWS|STREAMS|SERVED_K|WINDOW|GRAPHS|HC_SIDE|L2_PREFETCH|ENGRAM_AIO|ENGRAM_PACKED|ENGRAM_OWNED|ENGRAM_CACHE_MIB|ENGRAM_INSTREAM|ROUND_MS|DRAFT_MS)=' || true)
++  ENGINE_ENV+=(
++    "TF_DS_PROMPT_DISK_DIR=$PROMPT_DISK_DIR"
++    "TF_DS_PROMPT_DISK_GIB=$PROMPT_DISK_GIB"
++    "TF_DS_PROMPT_DISK_TAG=$PROMPT_DISK_TAG"
++  )
+ }
+ 
+ # Format environment assignments for a remote docker command.
+@@ -303,6 +296,10 @@
+   local rank="${1:?rank required}"
+   local rank_dir rank_mount rank_file_path remote_command cmd engram_mount
+ 
++  if (( ! DRY )); then
++    worker "$rank" "test -d '$PROMPT_DISK_HOST_DIR' && test -r '$ENGINE_BIN_DIR/native/bin/tensorfold-native' && test -r '$ENGINE_BIN_DIR/bin/tf-dsv41-lanes' && test -r '$ENGINE_BIN_DIR/lib/libtfgrammar.so'" >/dev/null 2>&1 ||
++      die "route-a engine or prompt disk directory missing on $(worker_host "$rank")"
++  fi
+   rank_dir="$DATA/rank-cache"
+   rank_mount=""
+   rank_file_path=""
+@@ -325,7 +322,7 @@
+   fi
+   [[ "$RDMA" == 0 ]] || cmd+=" --rdma ${NODE_HCAS[$rank]}"
+ 
+-  remote_command="mkdir -p \$HOME/.cache/dsv41-tensorfold && docker run -d --name $CONTAINER_NAME ${RUN_ARGS[*]} -v $NFS_VOLUME:/hf:ro $engram_mount $rank_mount $(format_env_args "${ENGINE_ENV[@]}") $(rank_nccl_env "$rank") $IMAGE $cmd"
++  remote_command="mkdir -p $STATE_DIR $LOG_DIR && docker run -d --name $CONTAINER_NAME ${RUN_ARGS[*]} -v $NFS_VOLUME:/hf:ro $engram_mount $rank_mount -v $ENGINE_BIN_DIR:/opt/tensorfold:ro -v $PROMPT_DISK_HOST_DIR:$PROMPT_DISK_DIR:rw $(format_env_args "${ENGINE_ENV[@]}") $(rank_nccl_env "$rank") $IMAGE $cmd"
+   if (( DRY )); then
+     printf '[dry-run] rank %s on %s:\n  %s\n' "$rank" "$(worker_host "$rank")" "$remote_command"
+     return 0
+@@ -372,6 +369,8 @@
+ 
+   rank_zero_command=(docker run -d --name "$CONTAINER_NAME" "${RUN_ARGS[@]}" -v "$HF_CACHE:/hf:ro")
+   rank_zero_command+=(-v "$API_KEY_DIRECTORY:$API_KEY_DIRECTORY:ro")
++  rank_zero_command+=(-v "$ENGINE_BIN_DIR:/opt/tensorfold:ro")
++  rank_zero_command+=(-v "$PROMPT_DISK_HOST_DIR:$PROMPT_DISK_DIR:rw")
+   [[ "$ENGRAM_PACKED" != 1 ]] || rank_zero_command+=(-v "$(packed_dir_here):/engram-packed:ro")
+   [[ "$RDMA" == 0 ]] || env_zero+=("TF_RDMA_DEVICES=${NODE_HCAS[0]}")
+   for array_entry in "${env_zero[@]}" "${ENGINE_ENV[@]}"; do
+@@ -484,6 +483,7 @@
+   cat <<EOF
+     API      http://${ip_address:-<spark-address>}:$PORT/v1   (model: $SERVED_NAME)
+     Window   $CONTEXT tokens · $PARALLEL at once · $MODEL_FORMAT · drafts $( [[ "$DRAFTS" == 1 ]] && echo on || echo off) · images $( [[ "$VISION" == 1 ]] && echo on || echo off)
++    Prompt   route-a disk $PROMPT_DISK_HOST_DIR -> $PROMPT_DISK_DIR ($PROMPT_DISK_GIB GiB, tag $PROMPT_DISK_TAG)
+     Logs     docker logs -f $CONTAINER_NAME$(for rank in 1 2 3; do printf '   (rank %s: ssh %s docker logs -f %s)' "$rank" "$(worker_host "$rank")" "$CONTAINER_NAME"; done)
+     Restart  $(launcher "$FABRIC_EXPECT") restart
+     Stop     ./stop.sh

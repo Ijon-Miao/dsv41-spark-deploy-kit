@@ -1,0 +1,20 @@
+--- a/scripts/nodes.sh
++++ b/scripts/nodes.sh
+@@ -856,7 +856,7 @@
+     path="$STATE_DIR/nccl-graph-rank0"
+     mkdir -p "$STATE_DIR"
+   else
+-    path="$(worker "$rank" 'mkdir -p /root/route-a-1214/state && echo /root/route-a-1214/state/nccl-graph-rank'"$rank"'"')" ||
++    path="$(worker "$rank" 'mkdir -p /root/route-a-1214/state && echo "/root/route-a-1214/state/nccl-graph-rank'"$rank"'"')" ||
+       die "could not reach $(worker_host "$rank") to write its NCCL graphs"
+   fi
+   printf '%s\n' "$path"
+@@ -874,7 +874,7 @@
+     if (( rank == 0 )); then
+       path="$STATE_DIR/nccl-graph-rank0"
+     else
+-      path="$(worker "$rank" 'echo /root/route-a-1214/state/nccl-graph-rank'"$rank"'"')" ||
++      path="$(worker "$rank" 'echo "/root/route-a-1214/state/nccl-graph-rank'"$rank"'"')" ||
+         die "could not reach $(worker_host "$rank") for its NCCL graphs' path"
+     fi
+     log "DRY_RUN: rank $rank's NCCL graph files would be written to $path{,-link-prev,-link-next}.xml"

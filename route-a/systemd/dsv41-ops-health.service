@@ -1,0 +1,23 @@
+[Unit]
+Description=route-a ops health check (failed units, timer liveness, telemetry freshness, cost/capacity thresholds; read-only)
+Documentation=file:///root/route-a-1214/README.md
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/root/route-a-1214/scripts/ops-health.sh
+OnFailure=dsv41-ops-failure.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+ExecStart=/root/route-a-1214/scripts/ops-health.sh --once
+TimeoutStartSec=120
+Nice=10
+StandardOutput=journal
+StandardError=journal
+# PASS=0 and WARN=1 are expected periodic outcomes; only FAIL=2 marks the unit failed
+# (which triggers OnFailure=dsv41-ops-failure.service for visibility).
+SuccessExitStatus=0 1
+
+[Install]
+WantedBy=multi-user.target

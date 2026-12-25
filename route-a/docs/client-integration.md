@@ -412,14 +412,18 @@ Anthropic `usage`（`anthropic.zig:394-412`）：
 
 ## 5. Tokenize 与预算预检（摘要）
 
-发送前调用 `POST /v1/tokenize`（或 `POST /v1/messages/count_tokens`）可拿到：
+发送前调用 `POST /v1/tokenize` 可拿到完整预算预检字段；`POST /v1/messages/count_tokens` 只返回
+`input_tokens`、`reply_budget_tokens`、`max_concurrent_streams_for_prompt` 三个字段（不含
+`requested_*`/`extent_tokens`/`limits_exceeded`，不新增响应字段）：
 
-- `count` / `input_tokens`：与 chat 同一模板、同一 `tools`/思考设置下的渲染 token 数。**必须传与正式请求相同的 `tools`、`reasoning_effort`/`chat_template_kwargs`/`thinking`，否则计数会偏小**。
-- `reply_budget_tokens = max(0, align2048(context_window) - count - 50)`。
-- `recommended_max_tokens = min(default_max_tokens, reply_budget_tokens)`。
-- `extent_tokens = align2048(count + recommended_max_tokens + 50)`。
-- `max_concurrent_streams_for_prompt = min(parallel, floor(context_pool / extent_tokens))`（`context_pool` 未知时为 `null`）。
-- `requested_max_tokens_fits`、`limits_exceeded`（超限仍 200，客户端据此调整）。
+- `count`（tokenize）/ `input_tokens`（count_tokens）：与 chat 同一模板、同一 `tools`/思考设置下的渲染 token 数。**必须传与正式请求相同的 `tools`、`reasoning_effort`/`chat_template_kwargs`/`thinking`，否则计数会偏小**。
+- `reply_budget_tokens = max(0, align2048(context_window) - count - 50)`（两个端点都有）。
+- `recommended_max_tokens = min(default_max_tokens, reply_budget_tokens)`（仅 `/v1/tokenize`）。
+- `extent_tokens = align2048(count + recommended_max_tokens + 50)`（仅 `/v1/tokenize`）。
+- `max_concurrent_streams_for_prompt = min(parallel, floor(context_pool / extent_tokens))`（`context_pool` 未知时为 `null`；两个端点都有）。
+- `requested_max_tokens_fits`、`limits_exceeded`（仅 `/v1/tokenize`；超限仍 200，客户端据此调整）。
+- **多模态占位**：`/v1/tokenize` 的 `messages` 分支与 `/v1/messages/count_tokens` 会像 chat 一样执行 `normalizeImages` 并展开图片/视频占位 token（`prompt.spans`），因此含图/视频请求的 `count`/`input_tokens` 与预算字段与 chat 实际 `prompt_len` 同源；text-only 部署仍对图片/视频请求返回 400。`messages` 的 `max_tokens` 仍必须为非负整数（整数字符串容忍），`0`/缺省用默认值。
+- **窗口末端准入（build-34）**：Chat/Responses 回复空间 = `max(0, floor(window/2048)×2048 − prompt − 50)`（`admission.chatRoom`，`window < 2048` 保留 `window − prompt` 兼容规则）；`room < 1` 或显式 `max_tokens`/`max_output_tokens` 超过 room → **400 `context_length_exceeded`**；省略 `max_tokens` → 钳到 room（HTTP 200）；引擎 `PromptTooLong` 也映射为 400 `context_length_exceeded`（不再返回 500）。
 
 route-a 参考矩阵（`context_window=1,048,576`、`pool=2,097,152`、`parallel=16`、默认 `max_tokens=32,768`）见 `docs/api-reference.md` 与 `README.md`；`TF_DS_WINDOW` 是部署期运行时值，**以 `/v1/tokenize` 返回为准**。1M prompt 使用默认 32,768 时仅 1 路并发，改用 `recommended_max_tokens=1,535` 可容纳 2 路；1M 冷 prefill 约 643 s，缓存命中重发约 2.21 s（BENCH-COMPARE-20261224 §3.2）。
 
@@ -472,15 +476,15 @@ ci: <key-2>
 
 | 状态 | 场景 | 响应结构 |
 |---:|---|---|
-| 400 | 参数/字段不支持、解析失败、reasoning_effort 越界、max_tokens 非法 | Chat/Completions：普通请求拒绝仅 `{"error":{"message":...,"type":"invalid_request_error"}}`（无 `param`/`code`；`.other`/`.server` 仅 `{"error":{"message":...}}`；上下文超限才追加 `param`/`code`）；Responses：translate 阶段拒绝为 `{"error":{"message":...,"type":"invalid_request_error","param":null,"code":null}}`，chat-plan 阶段拒绝（如 `reasoning.effort`、`thinking_budget`）经 OpenAI errorBody 透传，仅 `message`+`type`（无 `param`/`code`）；Anthropic：`{"type":"error","error":{"type":"invalid_request_error","message":...}}`；tokenize/detokenize：`{"error":{"message":...,"type":"invalid_request_error"}}` |
-| 400 | 上下文超限（chat） | `error.code="context_length_exceeded"`、`param` 为 `messages` 或 `prompt`；消息包含可用预算提示 |
+| 400 | 参数/字段不支持、解析失败、reasoning_effort 越界、max_tokens 非法 | Chat/Completions：普通请求拒绝仅 `{"error":{"message":...,"type":"invalid_request_error"}}`（无 `param`/`code`；`.other`/`.server` 仅 `{"error":{"message":...}}`；上下文超限才追加 `param`/`code`）；Responses：translate 阶段拒绝为 `{"error":{"message":...,"type":"invalid_request_error","param":null,"code":null}}`，chat-plan 阶段拒绝（如 `reasoning.effort`、`thinking_budget`）经 OpenAI errorBody 透传，仅 `message`+`type`（无 `param`/`code`）；Anthropic：`{"type":"error","error":{"type":"invalid_request_error","message":...}}`；tokenize/detokenize：`{"error":{"message":...,"type":"invalid_request_error"}}`。`max_tokens` 边界：Chat/Completions/Responses 的 `-5`/`-5.0`/`"-5"` 兼容钳为 1（200），`0`/缺省用 `default_max_tokens`，非整数 400；Anthropic `max_tokens` 必须为 JSON 正整数（`"16"`/`0`/负数/`1.5` 400 `max_tokens must be a positive integer`）；超 i64 的正整数在 Chat/Responses 按超限报 400 `context_length_exceeded` |
+| 400 | 上下文超限（Chat/Completions/Responses/Anthropic） | Chat/Completions：`error.code="context_length_exceeded"`、`param` 为 `messages` 或 `prompt`，消息包含可用预算提示；`room = max(0, floor(window/2048)×2048 − prompt − 50)`，`room < 1` 或显式 `max_tokens` 超 room → 400；省略 `max_tokens` 被钳到 room（200）；Responses 流式 `response.failed.error.code=context_length_exceeded`；Anthropic 非流式 400 `invalid_request_error`（message 含 `maximum context length`） |
 | 400 | Responses `previous_response_id` 不存在/已删/被淘汰 | `{"error":{"message":"previous response ... is not stored here (store: false, deleted, or evicted): send the conversation's items instead","type":"invalid_request_error","param":null,"code":null}}` |
 | 404 | 未知路径 / `GET`/`DELETE /v1/responses/{id}` 未命中 | 未知路径：`{"error":{"message":"unknown path ..."}}`；Responses：`{"error":{"message":"no stored response has id ...","type":"invalid_request_error","param":"response_id","code":null}}` |
 | 401 | 缺 key/错 key | 见 6.2，带 `WWW-Authenticate: Bearer` |
 | 404 | `/dashboard`、`/stats` 未启用 `--dashboard` | 走未知路径 404 |
 | 500 | 生成失败 / 内部错误 | Chat：`{"error":{"message":"the reply failed"}}` 或具体 message；Anthropic：`{"type":"error","error":{"type":"api_error","message":...}}`；流式内为 `error` 事件 |
 | 503 | 排空中（draining）的新推理 POST | `{"error":{"message":"the server is draining for maintenance and is not accepting new inference requests; retry after the Retry-After seconds","type":"server_error","param":null,"code":"draining"}}` + `Retry-After: 5`；仅影响 `inference=true` 路由（chat/completions/responses/messages），`/v1/tokenize`、`/v1/messages/count_tokens`、`/metrics`、`/health` 仍可用 |
-| 503 | 引擎忙（`error.Busy`） | chat 返回 503 `{"error":{"message":"the engine is busy; retry shortly","type":"invalid_request_error"}}`；Anthropic `overloaded_error`；tokenize 容量类 503 |
+| 503 | 引擎忙（`error.Busy`） | Chat/Completions 非流式 503 `{"error":{"message":"the engine is busy; retry shortly","type":"invalid_request_error"}}`；Chat/Completions 流式发 `{"message":...,"type":"server_error","code":"overloaded"}` 错误事件后 `[DONE]`；Anthropic 非流式与流式均 503 `overloaded_error`（`type=server_error` 的 Anthropic SSE 事件也映射为 503 `overloaded_error`）；Responses 流式失败事件 code：`context_length_exceeded`（超限）/`invalid_prompt`（请求类）/`server_error`（服务类）；tokenize/count_tokens 容量类 503 |
 | 501 | 不支持的 HTTP 方法 | **HTML 错误页**（`Content-Type: text/html;charset=utf-8`、`Connection: close`），页面含 `Error code: 501` 与 `Message: Unsupported method (...)`；不是 JSON（`routes.zig:110-113` 调用 `http_conn.sendError`，模板见 `http_conn.zig:372-410`） |
 
 重试建议：503 + `Retry-After: 5`（draining）和 503 busy 可退避重试；400/401/404 不重试；流中断开时不要自动重放到非幂等端点，应携带已有对话重新发起。
@@ -511,6 +515,7 @@ ci: <key-2>
   - `chat_thinking_budget` / `responses_thinking_effort` 的 WARN `'reasoning_tokens=14 exceeded thinking_budget=1024/512 + 128 tolerance'`：`Asserter.warn(condition, msg)` 在条件为假时才记录 warning，调用处把“未超预算”写成条件而把“超预算”写成消息，谓词写反导致假 WARN（实际 `reasoning_tokens=14` ≤ 1024/512）。
 - **修复**：`tools/client-compat-smoke.py` 的 `get_path` 支持 list 的 int 下标；超预算警告谓词改为 `reasoning_tokens <= budget + tolerance`（`Asserter.warn` 在条件为假时告警，即真正超预算才 WARN）。修复后本地 `--self-test` PASS。
 - **修复后复验（2026-12-25，rank0 对当前线上服务单发小请求）**：`LIVE client-compat-smoke: target=http://127.0.0.1:8888 ... cases=16` → **16/16 PASS、0 warn、0 fail，退出码 0**；覆盖 Chat（非流式/流式/流式+usage/tool_calls/thinking_budget）、Responses（非流式/流式/previous_response_id/function_call/thinking_effort）、Anthropic（非流式/流式/tool_use/count_tokens）与 vLLM tokenize/detokenize。证据：`.probe/route-a/.gate-logs/client-compat-smoke-fixed.log`。服务协议面与独立单发请求一致；所有请求为小规模单发，key 仅从 `/run/dsv41-flash/api-key` 读入且未打印。
+- **build-34 发布后复验（2026-12-25 20:41）**：client-compat-smoke **16/16 PASS**；API 边界冒烟 **9/9 PASS**（`chat max_tokens=-5` → 200 且 completion_tokens=1；`max_tokens=2000000` → 400 `context_length_exceeded`；`max_tokens=1.5` → 400；`messages/count_tokens` 顶层恰 3 字段；`tokenize` 顶层 14 字段且 `requested_max_tokens=128`；Anthropic `max_tokens=-5`/`"16"` → 400 `invalid_request_error`；`/health` 200、`/v1/models` 200）。证据：`.gate-logs/client-compat-smoke-after-34.log`、`.gate-logs/api-smoke-34.log`。
 - 发布后以安装副本 `/root/route-a-1214/tools/client-compat-smoke.py` 复跑应保持 16/16 PASS（发布记录见 `docs/recovery.md`/`README.md`）。
 
 ## 9. 参考

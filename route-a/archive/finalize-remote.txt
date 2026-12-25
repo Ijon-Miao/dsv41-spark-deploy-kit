@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+cp /tmp/route-a-upload/README.txt /root/route-a-1214/README.md
+rm -rf /tmp/route-a-upload
+rm -f /tmp/route-a-12414-switch.txt /tmp/route-a-14814-runner.txt /tmp/setup-route-a-dir.sh /tmp/install-route-a-files.sh
+echo "FINALIZED"
+ls -la /root/route-a-1214

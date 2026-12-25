@@ -1,0 +1,11 @@
+#!/bin/sh
+# Replace symlinks with hardlinks so Dir.iterate sees regular .file entries (engramTableNames skips symlinks).
+set -eu
+BASE="/root/route-a-1214"
+BLOBS="/models/hf/hub/models--local--DeepSeek-V4.1-Flash-1214-Uncensored-NVFP4/blobs"
+rm -f "$BASE/engram/model-00047-of-00048.safetensors" "$BASE/engram/model-00048-of-00048.safetensors"
+ln "$BLOBS/model-00047-of-00048.safetensors" "$BASE/engram/model-00047-of-00048.safetensors"
+ln "$BLOBS/model-00048-of-00048.safetensors" "$BASE/engram/model-00048-of-00048.safetensors"
+ls -la "$BASE/engram"
+stat -c '%h %s %F %n' "$BASE/engram"/*.safetensors
+echo HARDLINK_OK

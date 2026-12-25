@@ -138,6 +138,9 @@ MOCK_DOCKER
 cat >"$MOCK/ssh" <<'MOCK_SSH'
 #!/usr/bin/env bash
 printf 'ssh %s\n' "$*" >>"$MOCK_SSH_CALLS"
+if [[ "${MOCK_SSH_UNREACHABLE:-0}" == "1" ]]; then
+  exit 255
+fi
 host=""
 cmd=""
 while [[ $# -gt 0 ]]; do
@@ -308,6 +311,7 @@ run_stop() {
     STOP_TIMEOUT="${STOP_TIMEOUT_OVERRIDE:-5}" \
     DRAIN_FALLBACK_STABLE_SECONDS="${DRAIN_FALLBACK_SECONDS_OVERRIDE:-0}" \
     DRAIN_STABLE_READS=2 \
+    STOP_SHUTDOWN_MODE="${STOP_SHUTDOWN_MODE_OVERRIDE:-0}" \
     "$@" \
     bash "$STOP" >"$OUT" 2>&1
   RC=$?
@@ -664,6 +668,20 @@ run_start
 assert_rc 0 "$RC"
 assert_grep "state/recovery.json is corrupt; proceeding" "$OUT" "corrupt state warned"
 assert_grep "PASS: start lock probe ok" "$OUT" "corrupt state proceeds"
+
+CASE="shutdown-worker-unreachable-warn"
+reset_state
+STOP_SHUTDOWN_MODE_OVERRIDE=1 MOCK_SSH_UNREACHABLE=1 FORCE=1 run_stop
+assert_rc 0 "$RC"
+assert_grep "shutdown/reboot in progress" "$OUT" "shutdown WARN reported"
+assert_grep "unknown_workers=3" "$OUT" "unreachable workers counted"
+assert_grep "PASS\|WARN: shutdown/reboot" "$OUT" "degraded WARN summary"
+
+CASE="manual-worker-unreachable-fail"
+reset_state
+MOCK_SSH_UNREACHABLE=1 FORCE=1 run_stop
+assert_rc 1 "$RC"
+assert_grep "FAIL: dsv41-route-a-tf was not stopped/removed on every Spark" "$OUT" "manual stop remains fail-closed"
 
 # --- summary -------------------------------------------------------------------
 if (( FAILURES == 0 )); then

@@ -8,6 +8,8 @@
 | SLI 查询 | `scripts/route-a-sli` → `tools/route-a-sli.py` | 按需（只读） | 不写 |
 | 外部合成探针（rank3） | `scripts/external-probe.sh`（`dsv41-route-a-probe.service`）+ `dsv41-route-a-probe.timer`（每 60s，仅 rank3） | 60s | rank3 `state/probe/YYYYMMDD.jsonl`（自身目录） |
 | 探针拉取 | observer 每 120s 经环网 SSH 拉取 rank3 `state/probe/` | 内嵌于 observer | 仅读远端、写本地 observer 样本 |
+| 运维健康巡检 | `scripts/ops-health.sh`（`dsv41-ops-health.service`）+ `dsv41-ops-health.timer`（每小时，`RandomizedDelaySec=120`） | 1h | 不写（只读） |
+| 失败告警记录 | `scripts/ops-alert.sh`（`dsv41-ops-failure.service`，由 observer/readiness/drift/storage/cost/cache/ops-health 等 unit 的 `OnFailure=` 触发） | 事件 | `logs/ops-alerts.jsonl`（追加）+ `logger -p daemon.err -t dsv41-ops` |
 
 ---
 
@@ -39,11 +41,13 @@
 | `ttft_p95` | TTFT P95 相对 1h 基线 `> 2.0×`（至少 3 个当前样本 + 10 个基线样本） | WARN |
 | `cache_hit` | 缓存命中率下降绝对值 `≥ 0.20` 或相对 `> 0.5`（prompt 增量 ≥1024、基线 ≥4096 才判定） | WARN |
 | `kvcache` | 使用率 `>70%` WARN、`>85%` FAIL（配额 200 GiB）；预计到 80% 配额 `<24h` WARN（按 ≥600s 增长跨度估算） | WARN/FAIL |
-| `probe` | rank3 探针超过 `180s` 未更新判定 stale | WARN |
+| `probe` | rank3 探针超过 `300s` 未更新判定 stale（原 180s 无余量；拉取失败重试缩短至 60s） | WARN |
 | `clock` | NTP stratum `≥10` WARN；offset `>100ms` WARN、`>1000ms` FAIL；与上一份 5 分钟样本相比 `stratum`/`ref_id`/`ref_name`/`ntp_synchronized` 任一变化 → `clock_change` WARN | WARN/FAIL |
 | `containers`/`workers` | 容器非 Running / worker 不可达 | WARN/FAIL |
-| `logs`/`nv_err`/`state` | `logs`：rank0 与 worker 容器的 `docker logs --since 5m 2>&1` 中 error/panic/fatal 与 warn 行数增量（>0 WARN）；`nv_err`：`journalctl -k` 近 6 分钟 `NV_ERR_NO_MEMORY` 行数（>0 WARN）；`state`：仅 `state.json` 无法解析时 `state_corrupt` WARN（无 state 体积检查） | WARN |
+| `logs`/`nv_err`/`state` | `logs`：rank0 与 worker 容器的 `docker logs --since 5m 2>&1` 中 error/panic/fatal 与 warn 行数增量（>0 WARN）；`nv_err`：`journalctl -k` 近 6 分钟 `NV_ERR_NO_MEMORY` 行数（>0 WARN，`detail` 带分 rank 明细如 `rank0=1 rank3=2`）。**已知 SKU 现象**：仅 FE 节点（rank0 spark1、rank3 spark4，`NVIDIA_DGX_Spark`）在 route-a 启动/模型加载窗口与高负载压测时出现 `NVRM: nvCheckOkFailedNoLog ... Out of memory [NV_ERR_NO_MEMORY] ... _memdescAllocInternal`；xFUSION 节点（rank1 spark2、rank2 spark3）无。判定口径：`Xid=0`、容器 `OOMKilled=false`、`MemAvailable` 仍充足（实测 27.4/28.6 GiB）时保持 WARN、不按真实 OOM 处理；若在非启动窗口持续出现，按真实故障排查；`state`：仅 `state.json` 无法解析时 `state_corrupt` WARN（无 state 体积检查） | WARN |
+| `ops`（新增，`CHECK_KEYS` 14→15） | failed units（`systemctl --failed` 非空）、timer liveness（8 个 timer：7 契约 + `dsv41-ops-health.timer`，需 active+enabled 且上次触发年龄在阈值内：recovery 900s、observer/cost-sampler 300s、prompt-cache-history 900s、ops-health 3900s、日级 readiness/drift/storage-inventory 93600s）、recovery controller 心跳（`state/recovery.json` `last_heartbeat_epoch` 回退 `updated_epoch` ≤900s；`last_action_ts=0` 时 `last_action_kind`/`last_restart_epoch`/`last_rollback_epoch` 必须为空/0）、遥测新鲜度（cost-telemetry 300s、cache-history 900s、observer 120s） | WARN |
 
+- 启动/冷启动宽限：`dsv41-route-a.service` 处于 `activating`/`reloading` 且状态年龄 ≤360s，或启动 uptime ≤300s 且服务非 `active` 且状态年龄 ≤360s 时，`health`/`metrics`/缺指标/容器未运行相关告警降级 WARN（`stack.starting=true`，避免开机 70–140s 内误报 FAIL）；超过宽限仍按原级别。`unit_restart_loop`：宿主机 unit 处于 `activating+auto-restart` 且 `NRestarts≥10`（或任意状态 `NRestarts≥50`）记 WARN，detail 列 unit 名与 `NRestarts`（如 OEM VNC/agent 循环，仅报告不自动处理）。observer unit 增加 `After=dsv41-route-a.service`（不设 `Wants`，不触发启动）。新增环境变量：`OBSERVER_STACK_SERVICE`（默认 `dsv41-route-a.service`）、`OBSERVER_SYSTEMCTL_BIN`、`OBSERVER_RECOVERY_STATE`（默认 `state/recovery.json`）。
 - 退出码：`0=PASS`、`1=WARN`、`2=FAIL`；unit 配置 `SuccessExitStatus=0 1`（WARN 是 rank0 本地时钟 stratum=10 下的常态基线，只有 FAIL 标记 unit failed 以便告警）。
 - 运行模式：
   ```bash
@@ -109,3 +113,20 @@
   4. 夹具/回归：`observer-selftest.log`（46/46 checks，RC=0）、`route-a-sli-selftest.log`（15/15 checks，RC=0）、`storage-inventory-selftest.log`（7/7，RC=0）通过（见 `.gate-logs/`）。
 - 尚未完成的观测项：24h soak（`route-a-sli --since 24h` 输出可用性、TTFT P95、kvcache ETA；`requests_total` 增量与 access log POST 数对账排除 `unauthenticated`；`state` 用量 <10 MB/天；journal 无异常）；`clock` WARN 为当前已知基线（未接外源 NTP/PTP），接入后随实测收敛。
 - 只读查询不影响服务；observer 单次开销 <1s/30s，14 天历史磁盘 <50 MB（压缩后约 1–2 MB/天）。
+
+---
+
+## 5. 运维健康巡检与失败告警（ops-health / ops-alert）
+
+`scripts/ops-health.sh` 是每小时只读巡检入口（`--once` 为 timer 入口，`--check` 为同逻辑只读校验，`--self-test` 用 mktemp fixture 自测；不写状态文件）。退出码 `0=PASS`、`1=WARN`、`2=FAIL`，unit 设 `SuccessExitStatus=0 1`（PASS/WARN 是周期常态），仅 FAIL 会把 unit 标为 failed 并触发 `OnFailure=dsv41-ops-failure.service`。
+
+检查项（阈值可用 `OPS_*` 环境变量覆盖）：
+
+1. **failed units**：`systemctl --failed` 中 route-a 托管 unit 失败 → FAIL；其他宿主机 unit 失败 → WARN（detail 列出 unit 名）。
+2. **timer liveness**：7 个契约 timer + `dsv41-ops-health.timer` 需 active+enabled 且上次触发年龄在允许范围内（recovery ≤900s、observer/cost-sampler ≤300s、prompt-cache-history ≤900s、其余含小时/日级与 ops-health 宽松阈值）。
+3. **recovery controller 心跳**：`state/recovery.json` 的 `last_heartbeat_epoch`（回退 `updated_epoch`）≤900s（`OPS_RECOVERY_MAX_AGE_SECONDS`），并检查 action 字段一致性。
+4. **遥测新鲜度**：`state/cost-telemetry` 300s、`state/cache-history` 900s、`state/observer` 120s（最新文件 mtime；可用 `OPS_*_STALE_SECONDS` 覆盖）。
+5. **容量/成本阈值**：root 磁盘 ≥70% WARN / ≥80% FAIL；kvcache 占配额 ≥70% WARN / ≥85% FAIL（`OPS_ROOT_WARN_PCT`/`OPS_ROOT_FAIL_PCT`/`OPS_KVCACHE_WARN_PCT`/`OPS_KVCACHE_FAIL_PCT`）；可选运行 `ops/dsv41-unit-cost-report.sh --check`（`OPS_RUN_COST_CHECK=1`）。
+
+`scripts/ops-alert.sh` 是各 unit 的 `OnFailure=dsv41-ops-failure.service` 目标：oneshot 追加一行 JSON 到 `logs/ops-alerts.jsonl`（字段 `ts`/`epoch`/`host`/`source`/`event`/`unit`/`failed_units`），并写 `logger -p daemon.err -t dsv41-ops` syslog；**从不重启、停止或修改任何服务**；支持 `--self-test`。自测/验收证据见 `.gate-logs/ops-fix-20261225-observer-selftest.log`（observer 55/55 checks）、`.gate-logs/ops-fix-20261225-remotetests.log`（`ops-health` 7/7 cases、`ops-alert --self-test` PASS）与 `.gate-logs/ops-fix-20261225-release-selftest.log`。
+- 线上验收（2026-12-25 build-34 发布后）：`ops-health --once` 输出 `FAILED_UNITS none`、`TIMERS active=enabled last_trigger_fresh (8 timers)`、`RECOVERY heartbeat fresh`、3 条 `TELEMETRY fresh`、2 条 `THRESHOLD PASS`、`REPORT unit-cost-report check WARN`（历史 24h 遥测缺口）→ `SUMMARY status=WARN pass=8 warn=1 fail=0 readonly=1`（RC=1 属周期允许）。发布后修复两处实测差异：① `systemctl show` 多 unit 时 `LastTriggerUSecMonotonic` 可能位于 `Id` 之前导致错位 → 改为逐 timer 查询；② 真实 systemd 返回人类可读时长（如 `3h 41min 24.116062s`）而非微秒数字 → 增加 `parse_monotonic_us` 兼容两种格式（自测 8/8，含 `human_monotonic_pass`；证据 `.gate-logs/ops-fix-20261225-ops-health-selftest.log`、`.gate-logs/ops-health-after-34.log`）。

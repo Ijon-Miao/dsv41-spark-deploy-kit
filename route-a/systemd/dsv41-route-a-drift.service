@@ -9,6 +9,7 @@ WorkingDirectory=/root/route-a-1214
 Environment=HOME=/root
 ExecStart=/root/route-a-1214/scripts/drift-check.sh
 TimeoutStartSec=180
+OnFailure=dsv41-ops-failure.service
 Nice=10
 StandardOutput=journal
 StandardError=journal

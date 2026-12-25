@@ -5,6 +5,7 @@ After=network-online.target docker.service
 Wants=network-online.target
 ConditionPathExists=/root/route-a-1214/ops/dsv41-storage-inventory.sh
 StartLimitIntervalSec=0
+OnFailure=dsv41-ops-failure.service
 
 [Service]
 Type=oneshot

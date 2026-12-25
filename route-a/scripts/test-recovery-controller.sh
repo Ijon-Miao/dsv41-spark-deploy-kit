@@ -140,6 +140,9 @@ case "$sub" in
     exit 0
     ;;
   stop|disable|daemon-reload|enable)
+    if [[ -n "${MOCK_SYSTEMCTL_STOP_FAIL_TIMER:-}" && "$1" == "stop" && "${2:-}" == "$MOCK_SYSTEMCTL_STOP_FAIL_TIMER" ]]; then
+      exit 1
+    fi
     exit 0
     ;;
 esac
@@ -378,6 +381,15 @@ assert_eq 0 "$RC" "exit code"
 assert_eq 0 "$(restart_count)" "restart count"
 assert_eq "HEALTHY" "$(state_get phase)" "phase"
 assert_grep "PASS: healthy" "$OUT" "healthy output"
+if python3 - "$FIX/state/recovery.json" <<'PY'
+import json, sys, time
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+now = int(time.time())
+hb = int(doc.get("last_heartbeat_epoch", 0))
+assert hb > now - 60, hb
+assert int(doc.get("last_success_epoch", 0)) > now - 60, doc.get("last_success_epoch")
+PY
+then pass "healthy state records fresh heartbeat + last_success_epoch"; else fail "heartbeat fields missing/stale"; fi
 
 CASE="three-failures-one-restart-rank0"
 reset_fixture
@@ -553,6 +565,15 @@ assert_eq 0 "$RC" "reset exit"
 assert_eq "HEALTHY" "$(state_get phase)" "reset phase"
 assert_eq 0 "$(state_get consecutive_recovery_failures)" "reset recovery failures"
 events_grep '"event":"reset"'
+if python3 - "$FIX/state/recovery.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc.get("last_action_ts") == 0, doc.get("last_action_ts")
+assert doc.get("last_action_kind") == "", doc.get("last_action_kind")
+assert int(doc.get("last_restart_epoch", 0)) == 0, doc.get("last_restart_epoch")
+assert int(doc.get("last_rollback_epoch", 0)) == 0, doc.get("last_rollback_epoch")
+PY
+then pass "reset clears action metadata consistently"; else fail "reset left inconsistent action fields"; fi
 
 # --- global breaker with recent actions (no action) -------------------------
 CASE="hourly-circuit-breaker"
@@ -908,6 +929,7 @@ run_rb() {
     ROLLBACK_EVENTS_FILE="$RB/logs/recovery-events.jsonl" \
     ROLLBACK_LOCK_FILE="$RB/state/recovery.lock" \
     ROLLBACK_STATE_FILE="$RB/state/recovery.json" \
+    MOCK_SYSTEMCTL_STOP_FAIL_TIMER="${MOCK_SYSTEMCTL_STOP_FAIL_TIMER:-}" \
     bash "$ROLLBACK" "$@" >"$OUT" 2>&1
   RC=$?
 }
@@ -937,6 +959,11 @@ test -f "$TMP/rb.stop.marker" && pass "stop.sh called" || fail "stop.sh not call
 assert_grep "stop.sh RECOVERY_LOCK_HELD=1" "$TMP/rb.calls" "stop.sh called with lock-held env"
 assert_grep "systemctl stop dsv41-route-a-recovery.timer" "$MCALLS" "recovery timer stopped before rollback"
 assert_grep "systemctl disable dsv41-route-a-recovery.timer" "$MCALLS" "recovery timer disabled before rollback"
+for extra_timer in dsv41-route-a-observer.timer dsv41-route-a-readiness.timer dsv41-route-a-drift.timer \
+    dsv41-cost-sampler.timer dsv41-prompt-cache-history.timer dsv41-storage-inventory.timer; do
+  assert_grep "systemctl stop $extra_timer" "$MCALLS" "timer $extra_timer stopped before rollback"
+  assert_grep "systemctl disable $extra_timer" "$MCALLS" "timer $extra_timer disabled before rollback"
+done
 [[ ! -e "$RB/etc/dsv41-route-a.service" ]] && pass "new unit removed" || fail "new unit still present"
 cmp -s "$RB/systemd/dsv41-flash-uncensored.rollback-env.conf" "$RB/etc/dsv41-flash-uncensored.service.d/zz-route-a-rollback.conf" && pass "drop-in installed" || fail "drop-in not installed"
 [[ -f "$(ls "$RB"/state/rollback-backup/*/dsv41-route-a.service 2>/dev/null | head -n1)" ]] && pass "new unit backed up" || fail "new unit backup missing"
@@ -971,6 +998,22 @@ assert "rollback failed" in doc.get("needs_operator_reason", ""), doc.get("needs
 PY
 then pass "failed rollback wrote phase=NEEDS_OPERATOR + reason"; else fail "failed rollback state wrong"; fi
 assert_grep '"event":"rollback_failed"' "$RB/logs/recovery-events.jsonl" "rollback_failed event"
+
+CASE="rollback-timer-stop-fail"
+reset_fixture
+build_rb
+MOCK_SYSTEMCTL_STOP_FAIL_TIMER="dsv41-route-a-observer.timer" run_rb
+assert_eq 2 "$RC" "failed timer stop exit"
+assert_grep '"event":"timer_stop_failed"' "$RB/logs/recovery-events.jsonl" "timer_stop_failed event"
+assert_grep "could not stop timer dsv41-route-a-observer.timer" "$OUT" "failed timer named"
+if python3 - "$RB/state/recovery.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc.get("phase") == "NEEDS_OPERATOR", doc.get("phase")
+assert "timer" in doc.get("needs_operator_reason", ""), doc.get("needs_operator_reason")
+PY
+then pass "rollback timer stop failure is fail-closed NEEDS_OPERATOR"; else fail "rollback timer fail state wrong"; fi
+[[ ! -e "$TMP/rb.stop.marker" ]] && pass "stop.sh not called when timer stop fails" || fail "stop.sh called despite timer fail-closed"
 
 CASE="rollback-controller-caller"
 reset_fixture

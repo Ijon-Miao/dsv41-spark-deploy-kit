@@ -1,0 +1,15 @@
+#!/bin/sh
+# Copy the built route-a engine prefix from rank 0 to the three workers and verify hashes.
+set -eu
+SRC="/root/route-a-1214/engine"
+FILES="native/bin/tensorfold-native bin/tf-dsv41-lanes lib/libtfgrammar.so"
+
+echo "=== rank0 ==="
+(cd "$SRC" && sha256sum $FILES)
+for w in 192.0.2.2 203.0.113.1 198.18.0.1; do
+  echo "=== $w ==="
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "root@$w" "mkdir -p $SRC"
+  tar -C "$SRC" -czf - . | ssh -o BatchMode=yes -o ConnectTimeout=10 "root@$w" "tar -xzf - -C $SRC"
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "root@$w" "cd $SRC && sha256sum $FILES"
+done
+echo "DIST_OK"

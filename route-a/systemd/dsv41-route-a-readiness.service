@@ -10,6 +10,7 @@ Environment=HOME=/root
 # Read-only gate: writes only state/readiness-status.json and journal.
 ExecStart=/root/route-a-1214/scripts/recovery-readiness.sh
 TimeoutStartSec=600
+OnFailure=dsv41-ops-failure.service
 # exit 0 PASS and exit 1 WARN (e.g. missing RTO baseline / address drift) are expected timer outcomes;
 # only exit 2 FAIL should mark the oneshot unit failed for visibility.
 SuccessExitStatus=0 1

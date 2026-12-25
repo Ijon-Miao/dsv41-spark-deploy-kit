@@ -35,9 +35,9 @@ assert SCRIPTS.is_dir(), "scripts dir missing"
 assert UNITD.is_dir(), "drop-in dir missing"
 
 GEN_SH = r"""#!/usr/bin/env bash
-# This start's API key: 32 bytes from /dev/urandom, SHA-256, 64 lowercase hex. Written to
-# tmpfs (/run), mode 0600, so it disappears at power-off. The unit runs it as ExecStartPre;
-# start.sh passes the file to rank 0 with --api-key-file.
+# API key generator: 32 bytes from /dev/urandom, SHA-256, 64 lowercase hex. Written to
+# tmpfs (/run), mode 0600, so it disappears at power-off. The unit runs it as ExecStartPre
+# only when the key file is absent; never prints the key.
 set -euo pipefail
 umask 077
 install -d -m 0700 /run/dsv41-flash
@@ -47,14 +47,13 @@ head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 > "$tmp"
 chmod 0600 "$tmp"
 mv -f "$tmp" /run/dsv41-flash/api-key
 trap - EXIT
-printf 'dsv41-flash API KEY: %s\n' "$(cat /run/dsv41-flash/api-key)"
 """
 
 DROPIN_CONF = r"""[Service]
-# Fresh random SHA-256 API key on every start (boot and manual restart).
-ExecStartPre=/root/dsv41-flash/scripts/gen-api-key.sh
-# Keep the key at the end of the journal, so `systemctl status` shows this start's key.
-ExecStartPost=/bin/sh -c 'echo; echo "dsv41-flash API KEY: $(cat /run/dsv41-flash/api-key)"'
+# Create the API key only when /run/dsv41-flash/api-key is absent; never rotate on a plain
+# restart and never print the key to stdout or the journal. Rotate deliberately with
+# /root/dsv41-flash/scripts/gen-api-key.sh when intended.
+ExecStartPre=/bin/sh -c '[ -s /run/dsv41-flash/api-key ] || /root/dsv41-flash/scripts/gen-api-key.sh'
 """
 
 START_BLOCK = r'''

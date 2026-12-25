@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+cp /tmp/route-a-upload/local.sh.txt /root/route-a-1214/scripts/local.sh
+bash -n /root/route-a-1214/scripts/local.sh
+grep -n "SOCKET_IFNAME\|MASTER_ADDR" /root/route-a-1214/scripts/local.sh
+echo LOCAL_APPLIED

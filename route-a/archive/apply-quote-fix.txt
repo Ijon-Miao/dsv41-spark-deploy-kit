@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+BASE="/root/route-a-1214"
+patch -d "$BASE" -p1 -i /tmp/route-a-upload/nodes-quote.patch.txt
+bash -n "$BASE/scripts/nodes.sh"
+sed -n '856,864p;874,881p' "$BASE/scripts/nodes.sh"
+echo QUOTE_FIX_OK

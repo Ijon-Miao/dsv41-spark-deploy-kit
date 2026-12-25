@@ -1,0 +1,17 @@
+#!/bin/sh
+# Compare the route-a build-key inputs (except Engram tables) across the 4 nodes.
+set -eu
+check() {
+  echo "=== $1 ==="
+  cd /models/hf
+  sha256sum \
+    hub/models--local--DeepSeek-V4.1-Flash-1214-Uncensored-NVFP4/snapshots/1214unc1/config.json \
+    tensorfold-dsv41/1214unc1/dsv41_token_map.json \
+    tensorfold-dsv41/kit-6033ea48/kit/engram.json
+  (cd tensorfold-dsv41/kit-6033ea48/kit && find . -maxdepth 3 -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)
+}
+check rank0
+for w in 192.0.2.2 203.0.113.1 198.18.0.1; do
+  echo "=== $w ==="
+  ssh -o BatchMode=yes -o ConnectTimeout=10 root@$w 'cd /models/hf && sha256sum hub/models--local--DeepSeek-V4.1-Flash-1214-Uncensored-NVFP4/snapshots/1214unc1/config.json tensorfold-dsv41/1214unc1/dsv41_token_map.json tensorfold-dsv41/kit-6033ea48/kit/engram.json && (cd tensorfold-dsv41/kit-6033ea48/kit && find . -maxdepth 3 -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)'
+done

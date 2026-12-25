@@ -576,7 +576,7 @@ curl -s http://127.0.0.1:8888/health
 ### 6.2 开机自启（B）
 
 - head 上 `dsv41-flash.service` 必须 `enabled`；`Type=oneshot` + `RemainAfterExit=yes`；`Restart=on-failure`、`RestartSec=60`、`StartLimitIntervalSec=0`、`TimeoutStartSec=0`；
-- `ExecStartPre=scripts/gen-api-key.sh` 每次启动在 tmpfs `/run/dsv41-flash/api-key` 生成新的随机 key；`ExecStart=start-switchless.sh` → `start.sh`；
+- `ExecStartPre` 仅在 `/run/dsv41-flash/api-key` 缺失时调用 `scripts/gen-api-key.sh`（tmpfs，0600；普通重启不轮换，不打印 key）；`ExecStart=start-switchless.sh` → `start.sh`；
 - `start.sh` 读取 `scripts/local.sh`（B 配置），校验 `/root/.local/state/dsv41-tensorfold/prepared` 的 marker（包含 model revision、image、worker 地址等）；匹配则跳过 prepare，直接启动 head 容器并通过 SSH 环网地址拉起三台 worker；
 - 三台 worker 没有独立的 `dsv41-flash.service`，容器 `restart=no`，由 head 启动脚本驱动；四台 `docker.service` 与 `dsv41-fabric-routes.service` enabled，环网地址由 netplan 静态持久化；
 - 若 head 先启动、worker 尚未就绪，systemd 每 60 秒重试；四机正常开机后约 1 分钟 ready；

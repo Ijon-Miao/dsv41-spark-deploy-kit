@@ -15,8 +15,10 @@
 #   * Every real rollback appends audit events to logs/recovery-events.jsonl.
 #   * The controller may invoke this script while it owns the lease; it exports
 #     RECOVERY_LOCK_HELD=1 so this script does not deadlock on its own lock or busy-skip.
-#   * Before touching the new stack, real rollback stops and disables
-#     dsv41-route-a-recovery.timer, writes state/recovery.json phase=ROLLBACKING,
+#   * Before touching the new stack, real rollback stops and disables ALL route-a
+#     timers (rank0 7 contract timers + optional ops-health + rank3 probe timer);
+#     any stop/disable failure is event-logged and fail-closed (NEEDS_OPERATOR).
+#     It then writes state/recovery.json phase=ROLLBACKING,
 #     then on success writes ROLLED_BACK (clearing any lease) + rollback_done, and on
 #     failure writes NEEDS_OPERATOR with needs_operator_reason + rollback_failed.
 #   * Exit codes: 0 PASS (or busy-skip WARN), 2 FAIL.
@@ -34,6 +36,17 @@ STATE_FILE="${ROLLBACK_STATE_FILE:-$STATE_DIR/recovery.json}"
 OLD_SERVICE="dsv41-flash-uncensored.service"
 NEW_SERVICE="dsv41-route-a.service"
 RECOVERY_TIMER="dsv41-route-a-recovery.timer"
+readonly ROUTE_A_TIMERS=(
+  dsv41-route-a-recovery.timer
+  dsv41-route-a-observer.timer
+  dsv41-route-a-readiness.timer
+  dsv41-route-a-drift.timer
+  dsv41-cost-sampler.timer
+  dsv41-prompt-cache-history.timer
+  dsv41-storage-inventory.timer
+)
+readonly ROUTE_A_OPTIONAL_TIMERS=(dsv41-ops-health.timer)
+readonly RANK3_PROBE_TIMER="dsv41-route-a-probe.timer"
 DROPIN_SOURCE="$BASE/systemd/dsv41-flash-uncensored.rollback-env.conf"
 DROPIN_DIR="$SYSTEMD_DIR/dsv41-flash-uncensored.service.d"
 DROPIN_TARGET="$DROPIN_DIR/zz-route-a-rollback.conf"
@@ -75,6 +88,60 @@ append_event() {
   return 0
 }
 
+
+# Resolve the rank3 probe host (WORKER3) from env or scripts/local.sh.
+resolve_probe_host() {
+  local local_sh="$BASE/scripts/local.sh" value=""
+
+  if [[ -n "${ROLLBACK_PROBE_HOST:-}" ]]; then
+    printf '%s\n' "$ROLLBACK_PROBE_HOST"
+    return 0
+  fi
+  if [[ -r "$local_sh" ]]; then
+    value="$(bash -c 'set +u; source "$1" >/dev/null 2>&1; printf "%s" "${WORKER3:-}"' _ "$local_sh" 2>/dev/null || true)"
+  fi
+  printf '%s\n' "$value"
+}
+
+# Stop and disable every route-a timer before switching stacks.
+# Fail-closed: any failed stop/disable is recorded as an event and returns 1.
+stop_all_route_a_timers() {
+  local timer host q_timer
+  local -a timers=("${ROUTE_A_TIMERS[@]}")
+
+  for timer in "${ROUTE_A_OPTIONAL_TIMERS[@]}"; do
+    if [[ -e "$SYSTEMD_DIR/$timer" || -L "$SYSTEMD_DIR/$timer" ]]; then
+      timers+=("$timer")
+    fi
+  done
+  for timer in "${timers[@]}"; do
+    if ! systemctl stop "$timer" 2>/dev/null; then
+      append_event "timer_stop_failed" "systemctl stop $timer failed" "ROLLBACKING"
+      echo "FAIL: rollback could not stop timer $timer (fail-closed)" >&2
+      return 1
+    fi
+    if ! systemctl disable "$timer" 2>/dev/null; then
+      append_event "timer_disable_failed" "systemctl disable $timer failed" "ROLLBACKING"
+      echo "FAIL: rollback could not disable timer $timer (fail-closed)" >&2
+      return 1
+    fi
+  done
+  host="$(resolve_probe_host)"
+  if [[ -n "$host" ]]; then
+    q_timer="$(printf '%q' "$RANK3_PROBE_TIMER")"
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "$host" \
+        "systemctl stop $q_timer && systemctl disable $q_timer" 2>/dev/null; then
+      append_event "timer_stop_failed" "rank3 $host systemctl stop/disable $RANK3_PROBE_TIMER failed" "ROLLBACKING"
+      echo "FAIL: rollback could not stop/disable $RANK3_PROBE_TIMER on $host (fail-closed)" >&2
+      return 1
+    fi
+    append_event "rank3_probe_timer_stopped" "$host $RANK3_PROBE_TIMER stopped+disabled" "ROLLBACKING"
+  else
+    append_event "rank3_probe_timer_skipped" "WORKER3 not configured; rank3 probe timer not touched" "ROLLBACKING"
+  fi
+  return 0
+}
+
 # Print the rollback plan without touching anything (zero writes). 【无需回滚】
 dry_run() {
   local stop_state="missing"
@@ -84,7 +151,7 @@ dry_run() {
   [[ -e "$NEW_UNIT_TARGET" || -L "$NEW_UNIT_TARGET" ]] && unit_state="present"
   echo "ROLLBACK_DRY_RUN $(date -Is)"
   echo "[dry-run] base=$BASE systemd_dir=$SYSTEMD_DIR state_dir=$STATE_DIR"
-  echo "[dry-run] 0. systemctl stop/disable $RECOVERY_TIMER; write $STATE_FILE phase=ROLLBACKING"
+  echo "[dry-run] 0. systemctl stop/disable all route-a timers (rank0: ${ROUTE_A_TIMERS[*]} + optional ${ROUTE_A_OPTIONAL_TIMERS[*]}; rank3: $RANK3_PROBE_TIMER); write $STATE_FILE phase=ROLLBACKING"
   echo "[dry-run] 1. stop route-a containers via $BASE/stop.sh (${stop_state})"
   echo "[dry-run] 2. systemctl stop/disable $NEW_SERVICE; back up and remove $NEW_UNIT_TARGET (${unit_state}) -> $STATE_DIR/rollback-backup/"
   echo "[dry-run] 3. mkdir -p $DROPIN_DIR; back up existing target; install $DROPIN_SOURCE -> $DROPIN_TARGET"
@@ -305,11 +372,13 @@ main() {
   run_epoch="$(date +%s)"
   backup_epoch="$(date +%Y%m%d-%H%M%S)"
   BACKUP_DIR="$STATE_DIR/rollback-backup/$backup_epoch-$$"
-  # Stop/disable the recovery timer before changing stacks so it cannot relaunch
-  # or act during/after rollback; stop only the timer, never recovery.service
-  # (the controller may be the caller of this rollback).
-  systemctl stop "$RECOVERY_TIMER" 2>/dev/null || true
-  systemctl disable "$RECOVERY_TIMER" 2>/dev/null || true
+  # Stop+disable ALL route-a timers (rank0 7 + optional ops-health + rank3 probe)
+  # before changing stacks so none can relaunch or act during/after rollback;
+  # stop only timers, never recovery.service (the controller may be the caller).
+  # Fail-closed: a failed stop/disable aborts the rollback with NEEDS_OPERATOR.
+  if ! stop_all_route_a_timers; then
+    fail_rollback "could not stop/disable all route-a timers"
+  fi
   update_recovery_state "ROLLBACKING" "rollback started (lock=${LOCK_KIND})" || true
   echo "ROLLBACK_START $(date -Is)"
   append_event "rollback_start" "dry_run=0 lock=${LOCK_KIND} base=$BASE" "ROLLBACKING"

@@ -58,7 +58,7 @@ systemd 侧：`dsv41-route-a.service` 为 `Type=oneshot` + `RemainAfterExit=yes`
 - 定时入口：`dsv41-route-a-recovery.timer`（每 **30s**）→ `dsv41-route-a-recovery.service` → `scripts/recovery-controller.sh --timer`。
 - 失败入口：`dsv41-route-a.service` 的 `OnFailure=dsv41-route-a-failure.service` → `scripts/recovery-controller.sh --on-failure`；**只记录事件与状态，从不直接动作**。
 - 共享锁：`state/recovery.lock`（flock；无 flock 时 mkdir 回退），`rollback.sh`、手工 `stop.sh` 与 `start.sh` 均遵循同一锁与 `active_lease` 契约；锁忙时追加 busy-skip 事件并退出 0（不排队风暴）。
-- 状态文件：`state/recovery.json`（原子替换 + `.bak` 旧副本）；事件流：`logs/recovery-events.jsonl`（每条含 `requests_running`/`requests_waiting`/`metrics_http` 字段与 `detail` 证据）；维护标记：`state/maintenance.until`；动作前 active lease 带过期时间（`RECOVERY_LEASE_GRACE` 默认 120s，持有者崩溃后安全接管）。
+- 状态文件：`state/recovery.json`（原子替换 + `.bak` 旧副本）；事件流：`logs/recovery-events.jsonl`（每条含 `requests_running`/`requests_waiting`/`metrics_http` 字段与 `detail` 证据）；维护标记：`state/maintenance.until`；动作前 active lease 带过期时间（`RECOVERY_LEASE_GRACE` 默认 120s，持有者崩溃后安全接管）。每次 timer 运行即写心跳 `last_heartbeat_epoch`/`last_heartbeat_at`，健康稳态刷新 `last_success_epoch`；`actions_last_hour` 每次 `state_save` 统一裁剪到滚动 1 小时（observer 与 ops-health 的 `ops` 检查以心跳 ≤900s 判活）。
 - `start.sh` 启动开始获取 `state/recovery.lock`（fd 7，非阻塞重试 `START_RECOVERY_LOCK_ATTEMPTS` 默认 25 次 × `START_RECOVERY_LOCK_DELAY` 0.2s ≈5s；重试窗口后仍忙则明确失败提示 recovery 动作进行中），避免 `OnFailure` 日志记录进程仅持有锁数毫秒时与 `start.sh` 抢锁导致启动失败；随后检查 `state/recovery.json` 的未过期 `active_lease`：仅当 `action=restart` 且 `INVOCATION_ID` 非空（controller 的 `systemctl restart` 启动）允许继续；手工启动（无 `INVOCATION_ID`）或 `action=rollback` 等其它 lease 一律拒绝并提示等待；lease 已过期或 state 损坏时告警后继续。controller 在 `systemctl restart` 前已释放 flock 仅保留 lease，因此不会与 `start.sh` 死锁；`start.sh` 调用 `stop.sh` 时传入 `RECOVERY_LOCK_HELD=1` 避免二次取锁。`START_LOCK_CHECK_ONLY=1` 为 fixture 测试钩子（完成锁与 lease 校验后退出）。
 
 ### 2.2 阶段与策略
@@ -74,7 +74,7 @@ systemd 侧：`dsv41-route-a.service` 为 `Type=oneshot` + `RemainAfterExit=yes`
 - **AUTO_ROLLBACK**：默认 `0`（不自动切回旧栈）；非零时在连续恢复失败达到上限后委托 `rollback.sh`，通过 `RECOVERY_LOCK_HELD=1` 共享锁；失败后置 `NEEDS_OPERATOR`。
 - **旧栈运行中**：检测到 `dsv41-flash-uncensored.service=active` → 状态 `ROLLED_BACK`，只观察，绝不在回滚后重启新栈。
 - **维护窗口**：`maintenance_until` 或 `state/maintenance.until` 未到期 → 只观察不动作；`systemctl stop` 后的 `inactive` 与 disabled/masked unit 同样只观察不抢启。
-- 其他模式：`--reset`（人工重置状态，保留 first_enabled/observe_until 窗口记录）、`--help`。退出码：`0` PASS/observe、`1` WARN（degraded/cooldown）、`2` FAIL（动作失败或 NEEDS_OPERATOR）。
+- 其他模式：`--reset`（人工重置状态，保留 first_enabled/observe_until 窗口记录；同时清空 `last_action_kind`、`last_restart_epoch`、`last_rollback_epoch`，与 `last_action_ts=0` 保持一致）、`--help`。退出码：`0` PASS/observe、`1` WARN（degraded/cooldown）、`2` FAIL（动作失败或 NEEDS_OPERATOR）。
 
 ### 2.3 运维查询
 
@@ -137,9 +137,12 @@ tail -n 20 /root/route-a-1214/logs/recovery-events.jsonl
 | `manifest` | `rollback.sh`、unit、scripts SHA-256 与 `state/deploy-manifest.sha256` 一致；manifest 缺失为 WARN（`READINESS_MANIFEST_REQUIRED=1` 时 FAIL） | WARN/FAIL |
 | `rollback-dry-run` | 执行 `rollback.sh --dry-run` 并检查退出 0 | FAIL |
 | `rto-baseline` | `state/rto-baseline.json` 已记录且新鲜（`READINESS_RTO_MAX_AGE_DAYS=90`；缺失/过期 WARN）；要求 `samples>=3`、`cold_start_seconds>0`、`rollback_seconds>0`、cold/rollback ≤180s（3min RTO）、`stop_started_at`/`ready_at`/`updated_at` ISO 时间戳且 ready≥stop、`models_http_status`、`key_restored_from_backup`、失败演练需 `failure_reason`（模板见 `docs/rto-baseline-template.json`） | WARN |
+| `api-whitelist` | tcp/8888 白名单运行态：`iptables` `DSV41_API` 链存在且规则符合（lo、10.0.0.0/8、192.168.0.0/16 ACCEPT、末尾 DROP）、`INPUT` 有跳转、`dsv41-api-whitelist.service` active+enabled、release 资产（脚本/unit）存在；`READINESS_API_WHITELIST_REQUIRED=1`（默认；设 `0` 可关闭该检查） | FAIL（要求时） |
+| `host-whitelist` | 管理面白名单运行态：`DSV41_HOST` 链（tcp 22/5900/8090/9101；`ESTABLISHED,RELATED`、lo、10.0.0.0/8、192.168.0.0/16 ACCEPT、末尾 DROP）、`INPUT` 跳转、`dsv41-host-whitelist.service` active+enabled、release 资产存在；`READINESS_HOST_WHITELIST_REQUIRED=1`（默认；设 `0` 可关闭） | FAIL（要求时） |
 
+- 检查项总计 **14 项**（原 12 + `api-whitelist` + `host-whitelist`）；`READINESS_API_WHITELIST_REQUIRED`/`READINESS_HOST_WHITELIST_REQUIRED` 默认 `1`，在无 iptables/公开套件环境可显式设 `0`。
 - 退出码 `0=PASS`、`1=WARN`、`2=FAIL`；`route-a-status.sh` 与 `state/readiness-status.json` 展示最近结果。
-- 可覆盖环境变量（夹具/测试）：`READINESS_ROOT`、`READINESS_STATE_DIR`、`READINESS_KEY_LIVE`、`READINESS_KEY_BACKUP`、`READINESS_MANIFEST`、`READINESS_ROLLBACK_DRY_RUN` 等（见脚本头部 36–66 行）。
+- 可覆盖环境变量（夹具/测试）：`READINESS_ROOT`、`READINESS_STATE_DIR`、`READINESS_KEY_LIVE`、`READINESS_KEY_BACKUP`、`READINESS_MANIFEST`、`READINESS_ROLLBACK_DRY_RUN`、`READINESS_API_WHITELIST_REQUIRED`、`READINESS_HOST_WHITELIST_REQUIRED`、`READINESS_IPTABLES_BIN` 等（见脚本头部 36–66 行）。
 - 当前实现状态：`key-live` 指向 `/run/dsv41-flash/api-key`；`start.sh` 启动时会把 live key 同步到 `state/secrets/api-key`（0600，目录 0700），live 缺失时从该备份恢复，两者皆无才失败退出。若备份尚未创建，门禁会明确报 FAIL/WARN（Value Plan 预期“暴露 key 备份缺失”），按既有 `life-1` 备份流程补齐后复跑应为 PASS。
 - **2026-12-25 线上验收（初验 → 修复 → 复验）**：
   - 初验 `./scripts/recovery-readiness.sh --once` 为 exit 1（WARN），10 PASS / 2 WARN / 0 FAIL：`old-local-addresses`（旧 local.sh legacy 地址）与 `rto-baseline`（文件未写入）。
@@ -156,8 +159,8 @@ tail -n 20 /root/route-a-1214/logs/recovery-events.jsonl
 ```
 
 - 取共享 `state/recovery.lock`；锁被占或控制器有未过期 lease → busy-skip 事件并退出 0。controller 调用时带 `RECOVERY_LOCK_HELD=1` 且自身持有 lease：允许直接执行，不重复取锁/不 busy-skip。
-- 真实回滚开始前先 `systemctl stop` + `systemctl disable` `dsv41-route-a-recovery.timer`（不停止 `recovery.service`，因为 controller 可能正是调用者），并把 `state/recovery.json` 原子写为 `phase=ROLLBACKING`（保留调用者 lease，备份 `.bak`）；成功写 `phase=ROLLED_BACK`（清空 `active_lease`、记录 `last_rollback_epoch`）并追加 `rollback_done`；任何失败写 `phase=NEEDS_OPERATOR` + `needs_operator_reason` 并追加 `rollback_failed`（若由 controller 调用则保留 lease 直至 controller 重新取锁）。
-- 失败时 `dsv41-route-a-recovery.timer` 已处于 stop+disabled；人工修复并处理后需按需 `systemctl enable --now dsv41-route-a-recovery.timer` / `recovery-controller.sh --reset`。
+- 真实回滚开始前统一 `systemctl stop` + `systemctl disable` 所有 rank0 定时器（7 个契约 timer，若 unit 文件存在还含 `dsv41-ops-health.timer`；不停止 `recovery.service`，因为 controller 可能正是调用者）以及 rank3 `dsv41-route-a-probe.timer`（由 `WORKER3`/`ROLLBACK_PROBE_HOST` 解析）；任一 stop/disable 失败会事件记录 `timer_stop_failed` 并 **fail-closed** 置 `NEEDS_OPERATOR`。随后把 `state/recovery.json` 原子写为 `phase=ROLLBACKING`（保留调用者 lease，备份 `.bak`）；成功写 `phase=ROLLED_BACK`（清空 `active_lease`、记录 `last_rollback_epoch`）并追加 `rollback_done`；任何失败写 `phase=NEEDS_OPERATOR` + `needs_operator_reason` 并追加 `rollback_failed`（若由 controller 调用则保留 lease 直至 controller 重新取锁）。
+- 失败时上述 timers 已处于 stop+disabled；人工修复并处理后需按需重新 `systemctl enable --now` 对应 timer / `recovery-controller.sh --reset`。
 - 移除/覆盖新 unit 或已有 drop-in 前，先复制到 `state/rollback-backup/<timestamp>-<pid>/`；每次真实回滚追加审计事件到 `logs/recovery-events.jsonl`。
 - 安装 `systemd/dsv41-flash-uncensored.rollback-env.conf`（`SOCKET_IFNAME=enp1s0f0np0`，补偿 ranks 1–2 的 `wlP9s9` down），重新启用并启动 `dsv41-flash-uncensored.service`，打印 health；保持原回滚语义。`--dry-run` 严格零写（不取锁、不写 state/opt 事件/备份，不调用 systemctl），仍打印计划并返回 0。
 - 不改动 `/root/dsv41-1214` 原部署、权重、镜像或原 API key；回滚后新栈容器/unit 已移除，恢复控制器进入 `ROLLED_BACK` 只观察。
@@ -177,9 +180,13 @@ tail -n 20 /root/route-a-1214/logs/recovery-events.jsonl
 | `dsv41-cost-sampler.{service,timer}` | 每 60s | 单位成本采样（见 `docs/cost.md`） |
 | `dsv41-prompt-cache-history.{service,timer}` | 每 5min | prompt cache ROI 历史采样（见 `docs/prompt-cache.md`） |
 | `dsv41-storage-inventory.{service,timer}` | 每日 03:40 ±600s | 存储只读巡检（见 `docs/storage-lifecycle.md`） |
+| `dsv41-ops-health.{service,timer}` | 每小时（`RandomizedDelaySec=120`） | 只读运维健康巡检（failed units/timer liveness/心跳/遥测/阈值；见 `docs/observability.md`） |
+| `dsv41-ops-failure.service` | OnFailure | 记录失败事件到 `logs/ops-alerts.jsonl` + syslog（`scripts/ops-alert.sh`，不动作；observer/readiness/drift/storage/cost/cache/ops-health 等 unit 的 `OnFailure=`） |
+| `dsv41-api-whitelist.service` | 开机/手工 | 应用/撤销 tcp/8888 白名单（`ops/dsv41-api-whitelist.sh apply\|flush`） |
+| `dsv41-host-whitelist.service` | 开机/手工 | 应用/撤销管理面白名单（`ops/dsv41-host-whitelist.sh apply\|flush`，tcp 22/5900/8090/9101） |
 | `dsv41-route-a-probe.{service,timer}` | rank3 每 60s | 外部合成探针（见 `docs/observability.md`） |
 
-前 7 个 timer 由 `release-route-a.sh --apply` 在 rank0 安装并 `enable` + `restart`；`dsv41-route-a-probe.{service,timer}` + `scripts/external-probe.sh` 由 `--apply` 安装到 rank3（`WORKER3`）并启用。`--no-restart` 不启用 timers/rank3 probe；`--engine-only` 只更新 engine 与 manifest。
+8 个 rank0 timer（7 个契约 timer + `dsv41-ops-health.timer`）由 `release-route-a.sh --apply` 在 rank0 安装并 `enable` + `restart`；`dsv41-api-whitelist.service`/`dsv41-host-whitelist.service` 在服务健康后由 `--apply` `enable` + `restart` 生效；`dsv41-route-a-probe.{service,timer}` + `scripts/external-probe.sh` 由 `--apply` 安装到 rank3（`WORKER3`）并启用。`--no-restart` 安装文件/unit 与 engine 并更新 manifest，但不启用 timers/白名单 unit/rank3 probe；`--engine-only` 只更新 engine 与 manifest（会全量重建 deploy manifest，见 `docs/release.md`）。
 
 ---
 
@@ -216,5 +223,11 @@ tail -n 20 /root/route-a-1214/logs/recovery-events.jsonl
 
 - 16:55:36 对 4 节点执行 `systemctl reboot`；4 节点 `boot_id` 全部变化（rank0 `d306ace2-8b8c-459a-ba44-795c1239785a`、rank1 `1090e0f7-16c3-4106-aff0-d9f35ee93cc9`、rank2 `5d6bcb30-3651-4f18-9fcb-57071bb9060f`、rank3 `16adaa07-2b96-487d-8d27-0a02b351eda7`，此前均已连续运行 8 天）。
 - 时间线：rank0 16:56:08 启动；16:56:34 systemd 自动拉起 `dsv41-route-a.service`（`enabled`；旧 `dsv41-flash-uncensored.service` 的 `multi-user.target.wants` 链接 absent、`/etc/systemd/system` unit 软链接 present）；16:56:45 `[start.sh] API key: restored /run/dsv41-flash/api-key from persistent backup (0600)`；16:57:43 `dsv41 prompt disk: rank 0 249 snapshot(s), 43320 MiB of 204800 MiB`；16:57:50 `Server answered after 39s`、smoke test OK、4 容器 Running；从触发 reboot 到全栈就绪 **141s**。
-- 复验：`systemctl is-active/enabled=active/enabled`、`systemctl --failed` 0 units、`systemctl is-system-running=running`、readiness **12 pass / 0 warn / 0 fail**、`drift-check` **DRIFT PASS: 150 files**、`route-a-status` `phase=HEALTHY, containers=4/4, running=0`、live key 与备份 `cmp` 相等、7 个 rank0 timers 与 rank3 probe timer 恢复排程/执行、`/v1/models`（Bearer）200。证据 `.gate-logs/reboot-verify-20261225.log`。
+- 复验（分时点）：`systemctl is-active/enabled=active/enabled`、`systemctl is-system-running=running`、readiness **12 pass / 0 warn / 0 fail**、`drift-check` **DRIFT PASS: 150 files**、`route-a-status` `phase=HEALTHY, containers=4/4, running=0`、live key 与备份 `cmp` 相等、7 个 rank0 timers 与 rank3 probe timer 恢复排程/执行、`/v1/models`（Bearer）200。**`systemctl --failed` 需分时点读**：16:57:56 的 `reboot-verify-20261225.log` 第 40 行实际记录 **`failed=1`**（`dsv41-route-a-observer.service` 冷启动早于 route-a 就绪的 3 次瞬态 FAIL，约 16:58:10 自行恢复）；16:58 之后定点复核（18:21/18:33）`systemctl --failed` 为 **0**。该冷启动瞬态已在第二轮复审修复（observer.service `After=dsv41-route-a.service` + 启动 360s/300s 宽限期降级 WARN，build-34 发布后生效）。证据 `.gate-logs/reboot-verify-20261225.log`。
 - 本次固化修复：① `release-route-a.sh --apply` 新增 `ensure_boot_activation`（enable route-a；仅把旧 wants 链接可逆移动到 `state/releases/<ts>/backup/`，保留 unit 软链接作为 rollback asset；曾试过 `systemctl disable`，会删除 `/etc/systemd/system` 旧 unit 软链接，已恢复并改为 mv 方案）；② `dsv41-route-a.service` 增加 `After/Wants=dsv41-fabric-routes.service`；③ `start.sh` 增加 `wait_for_workers`（`WORKER_WAIT_TIMEOUT` 默认 300s）覆盖 worker 尚未完成启动的窗口。
+
+### 6.5 第二轮复审 build-34 发布与验证（2026-12-25 20:33–20:41，PASS）
+
+- 全量 `--apply --yes` 发布 `20261225-203359`（preflight `pass=44 warn=4 fail=0`、apply `pass=53 warn=4 fail=0`、wall 101s、132 files/units、8 timers + `dsv41-api-whitelist.service`/`dsv41-host-whitelist.service` + rank3 probe enabled、`snapshot_engine_version=route-a-poc-v2`、备份 `state/releases/20261225-203359/backup/`），引擎 build-34 4 节点 manifest `c0e7185b4af5…`（`native=96d3827350b0… lanes=ccf15feb0c22… lib=934b23ec281b…`）。
+- 首次发布后 readiness/drift 暴露 `DSV41_HOST` 规则校验 bug：实际 `iptables -S` 输出 `-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT`（与添加时的 `ESTABLISHED,RELATED` 顺序不同）→ 修复为同时接受两种顺序（`drift-check.sh`/`recovery-readiness.sh`）；随后 `ops-health --once` 暴露 timer liveness 解析 bug（多 timer `systemctl show` 的 `LastTriggerUSecMonotonic` 字段位于 `Id` 之前导致错位，且真实 systemd 返回人类可读时长 `3h 41min 24.1s` 而非微秒）→ 改为逐 timer 查询并兼容两种格式（自测新增 `human_monotonic_pass`，8/8 PASS）。两者经 `--apply --yes --no-restart` 发布 `20261225-203637`/`203908`/`204134`/`204247`（最后一轮为文档同步；服务未重启）。
+- 最终验证：`/health` ok、`/v1/models` 200、readiness **14 pass / 0 warn / 0 fail**、`DRIFT PASS: 152 files`、8 timers active+enabled、两白名单 unit active+enabled（`DSV41_API`/`DSV41_HOST` 链已生效）、`systemctl --failed`=0、`ops-health --once` 8 PASS / 1 WARN（`unit-cost-report` 历史遥测缺口，exit 1 属允许）、`recovery.json` 经 `--reset` 清除历史 action 元数据后心跳/字段一致（heartbeat age 4s）。

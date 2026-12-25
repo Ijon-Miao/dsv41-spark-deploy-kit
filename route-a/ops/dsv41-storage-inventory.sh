@@ -16,6 +16,7 @@
 # 环境覆盖（均为可选）:
 #   STORAGE_WARN_PCT=70 STORAGE_FAIL_PCT=80
 #   STORAGE_KVCACHE_DIR=/root/route-a-1214/kvcache STORAGE_KVCACHE_QUOTA_GIB=200
+#   STORAGE_KVCACHE_WARN_FRACTION=70 STORAGE_KVCACHE_FAIL_FRACTION=85
 #   STORAGE_FREE_WARN_GIB=225 STORAGE_FREE_FAIL_GIB=210
 #   STORAGE_SCAN_PATHS="/models /root /var/lib/docker /var/log/journal <kvcache>"
 #   STORAGE_WORKERS="rank1:192.0.2.2 rank2:203.0.113.1 rank3:198.18.0.1"
@@ -31,7 +32,8 @@ readonly SCRIPT_VERSION="1.0.0"
 readonly DEFAULT_WARN_PCT=70
 readonly DEFAULT_FAIL_PCT=80
 readonly DEFAULT_KVCACHE_QUOTA_GIB=200
-readonly DEFAULT_KVCACHE_WARN_FRACTION=80
+readonly DEFAULT_KVCACHE_WARN_FRACTION=70
+readonly DEFAULT_KVCACHE_FAIL_FRACTION=85
 readonly DEFAULT_FREE_WARN_GIB=225
 readonly DEFAULT_FREE_FAIL_GIB=210
 readonly DEFAULT_TOP_N=20
@@ -96,7 +98,7 @@ dsv41-storage-inventory.sh — 只读存储容量与 inode 去重库存巡检（
   dsv41-storage-inventory.sh --help
 说明:
   - 只读【无需回滚】；不删除/移动/剪枝任何数据，不打印 API key 或 prompt 文本。
-  - 阈值: 根盘 >=70% WARN、>=80% FAIL；kvcache >=80% 配额 WARN、>=100% FAIL；
+  - 阈值: 根盘 >=70% WARN、>=80% FAIL；kvcache >=70% 配额 WARN、>=85% FAIL；
           根盘可用 <225GiB WARN、<210GiB FAIL（200GiB 配额 + 10% 余量护栏）。
   - 环境变量覆盖见脚本头部注释。
 EOF
@@ -242,6 +244,8 @@ load_config() {
     WARN_PCT="${STORAGE_WARN_PCT:-$DEFAULT_WARN_PCT}"
     FAIL_PCT="${STORAGE_FAIL_PCT:-$DEFAULT_FAIL_PCT}"
     KVCACHE_QUOTA_GIB="${STORAGE_KVCACHE_QUOTA_GIB:-$DEFAULT_KVCACHE_QUOTA_GIB}"
+    KVCACHE_WARN_FRACTION="${STORAGE_KVCACHE_WARN_FRACTION:-$DEFAULT_KVCACHE_WARN_FRACTION}"
+    KVCACHE_FAIL_FRACTION="${STORAGE_KVCACHE_FAIL_FRACTION:-$DEFAULT_KVCACHE_FAIL_FRACTION}"
     FREE_WARN_GIB="${STORAGE_FREE_WARN_GIB:-$DEFAULT_FREE_WARN_GIB}"
     FREE_FAIL_GIB="${STORAGE_FREE_FAIL_GIB:-$DEFAULT_FREE_FAIL_GIB}"
     TOP_N="${STORAGE_TOP_N:-$DEFAULT_TOP_N}"
@@ -258,6 +262,12 @@ load_config() {
         exit 2
     fi
     validate_int "STORAGE_KVCACHE_QUOTA_GIB" "$KVCACHE_QUOTA_GIB" 1 100000
+    validate_int "STORAGE_KVCACHE_WARN_FRACTION" "$KVCACHE_WARN_FRACTION" 1 100
+    validate_int "STORAGE_KVCACHE_FAIL_FRACTION" "$KVCACHE_FAIL_FRACTION" 1 100
+    if (( KVCACHE_WARN_FRACTION > KVCACHE_FAIL_FRACTION )); then
+        echo "STORAGE_KVCACHE_WARN_FRACTION($KVCACHE_WARN_FRACTION) 不能大于 STORAGE_KVCACHE_FAIL_FRACTION($KVCACHE_FAIL_FRACTION)" >&2
+        exit 2
+    fi
     validate_int "STORAGE_FREE_WARN_GIB" "$FREE_WARN_GIB" 1 1000000
     validate_int "STORAGE_FREE_FAIL_GIB" "$FREE_FAIL_GIB" 1 1000000
     validate_int "STORAGE_TOP_N" "$TOP_N" 1 1000
@@ -524,11 +534,12 @@ collect_kvcache_usage() {
         read -r KVCACHE_FILES KVCACHE_BYTES <<< "$line"
     fi
     local quota_bytes=$(( KVCACHE_QUOTA_GIB * 1024 * 1024 * 1024 ))
-    local warn_bytes=$(( quota_bytes * DEFAULT_KVCACHE_WARN_FRACTION / 100 ))
+    local warn_bytes=$(( quota_bytes * KVCACHE_WARN_FRACTION / 100 ))
+    local fail_bytes=$(( quota_bytes * KVCACHE_FAIL_FRACTION / 100 ))
     local usage_pct
     usage_pct="$(awk -v b="$KVCACHE_BYTES" -v q="$quota_bytes" 'BEGIN { if (q > 0) printf "%.1f", b * 100 / q; else printf "0.0" }')"
-    local detail="path=$KVCACHE_DIR files=$KVCACHE_FILES bytes=$KVCACHE_BYTES size=$(human_bytes "$KVCACHE_BYTES") quota=${KVCACHE_QUOTA_GIB}GiB warn=${DEFAULT_KVCACHE_WARN_FRACTION}%($(human_bytes "$warn_bytes")) used_pct=${usage_pct}%"
-    if (( KVCACHE_BYTES >= quota_bytes )); then
+    local detail="path=$KVCACHE_DIR files=$KVCACHE_FILES bytes=$KVCACHE_BYTES size=$(human_bytes "$KVCACHE_BYTES") quota=${KVCACHE_QUOTA_GIB}GiB warn=${KVCACHE_WARN_FRACTION}%($(human_bytes "$warn_bytes")) fail=${KVCACHE_FAIL_FRACTION}%($(human_bytes "$fail_bytes")) used_pct=${usage_pct}%"
+    if (( KVCACHE_BYTES >= fail_bytes )); then
         record_fail "KVCACHE $detail"
     elif (( KVCACHE_BYTES >= warn_bytes )); then
         record_warn "KVCACHE $detail"
@@ -642,9 +653,9 @@ print_asset_candidates() {
     local models_base
     models_base="$(prefix_path /models)"
     local -a candidates=(
-        "T1:$(prefix_path /root/cleanup-example)"
-        "T1:${models_base}/other-model-checkpoint"
-        "T1:$(prefix_path /root/other-service-a)"
+        "T1:$(prefix_path /root/cleanup-2026-12-12)"
+        "T1:${models_base}/LTX-2.5-uncensored-v1.1-FP8"
+        "T1:$(prefix_path /root/ltx25-comfy)"
         "T1:$(prefix_path /root/upgrade-1214)"
         "T1:$(prefix_path /root/.cache/pip)"
         "T2:${models_base}/hf/tensorfold-dsv41/1214nvfp/rank-cache"
@@ -826,7 +837,7 @@ run_remote_node() {
     if [[ -n "$SSH_KEY" && -f "$SSH_KEY" ]]; then
         ssh_opts+=(-i "$SSH_KEY")
     fi
-    local remote_env="STORAGE_WORKERS='' STORAGE_WARN_PCT='${WARN_PCT}' STORAGE_FAIL_PCT='${FAIL_PCT}' STORAGE_KVCACHE_QUOTA_GIB='${KVCACHE_QUOTA_GIB}' STORAGE_FREE_WARN_GIB='${FREE_WARN_GIB}' STORAGE_FREE_FAIL_GIB='${FREE_FAIL_GIB}' STORAGE_TOP_N='${TOP_N}' STORAGE_SKIP_DOCKER='${SKIP_DOCKER}' STORAGE_KVCACHE_DIR='${KVCACHE_DIR}'"
+    local remote_env="STORAGE_WORKERS='' STORAGE_WARN_PCT='${WARN_PCT}' STORAGE_FAIL_PCT='${FAIL_PCT}' STORAGE_KVCACHE_QUOTA_GIB='${KVCACHE_QUOTA_GIB}' STORAGE_KVCACHE_WARN_FRACTION='${KVCACHE_WARN_FRACTION}' STORAGE_KVCACHE_FAIL_FRACTION='${KVCACHE_FAIL_FRACTION}' STORAGE_FREE_WARN_GIB='${FREE_WARN_GIB}' STORAGE_FREE_FAIL_GIB='${FREE_FAIL_GIB}' STORAGE_TOP_N='${TOP_N}' STORAGE_SKIP_DOCKER='${SKIP_DOCKER}' STORAGE_KVCACHE_DIR='${KVCACHE_DIR}'"
     local remote_cmd="${remote_env} bash -s -- --remote --label '${label}'"
     local -a cmd=("${SSH_CMD_ARR[@]}" "${ssh_opts[@]}" "${SSH_USER}@${host}" "$remote_cmd")
 
@@ -905,10 +916,10 @@ run_self_test() {
     mkfile "$fx/models/hf/hub/models--local--DeepSeek-V4.1-Flash-1214-Uncensored-NVFP4/blobs/zz.safetensors" 1024
     mkfile "$fx/models/hf/tensorfold-dsv41/1214unc1/rank-cache/rank0of4.bin" 3072
     mkfile "$fx/models/hf/tensorfold-dsv41/1214nvfp/rank-cache/rank0of4.bin" 2048
-    mkfile "$fx/models/other-model-checkpoint/dummy.bin" 256
+    mkfile "$fx/models/LTX-2.5-uncensored-v1.1-FP8/dummy.bin" 256
     mkdir -p "$fx/models/DeepSeek-V4.1-Flash-1214-NVFP4-v1"
     mkdir -p "$fx/root/route-a-1214/engram"
-    mkfile "$fx/root/cleanup-example/root/pkg/dummy.tar" 512
+    mkfile "$fx/root/cleanup-2026-12-12/root/pkg/dummy.tar" 512
     mkfile "$fx/root/route-a-1214/kvcache/rank0/snap1.tfsnap" 1024
     mkfile "$fx/root/route-a-1214/kvcache/rank0/snap2.tfsnap" 256
     mkfile "$fx/root/route-a-1214/state/start.lock" 1

@@ -1,0 +1,13 @@
+[Unit]
+Description=Run route-a ops health and threshold report every hour
+Documentation=file:///root/route-a-1214/README.md
+
+[Timer]
+OnCalendar=hourly
+AccuracySec=1min
+RandomizedDelaySec=120
+Persistent=true
+Unit=dsv41-ops-health.service
+
+[Install]
+WantedBy=timers.target

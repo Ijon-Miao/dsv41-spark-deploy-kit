@@ -1,0 +1,11 @@
+#!/bin/sh
+# Build the full patched route-a TensorFold engine into /root/route-a-1214/engine
+# using the existing 1214-Uncensored image and the route-a scratch source tree.
+set -eu
+docker run --rm --entrypoint /bin/bash -e HOME=/root \
+  -v /root/upgrade-1214/route-a/tensorfold:/tensorfold \
+  -v /root/route-a-1214/engine:/out \
+  -w /tensorfold \
+  tensorfold-dsv41:native-26ca509cac1c \
+  -c 'nice -n 10 /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=121 -Doptimize=ReleaseFast -Dxgrammar=/opt/xgrammar --prefix /out -j20 install native grammar'
+echo BUILD_OK

@@ -8,8 +8,10 @@
 #   /root/route-a-1214/state/deploy-manifest.sha256
 #
 # Output: DRIFT PASS|WARN|FAIL and exit code 0 (PASS), 1 (WARN), 2 (FAIL).
-#   FAIL: manifest missing/malformed, tracked file missing or changed/symlinked.
+#   FAIL: manifest missing/malformed, tracked file missing or changed/symlinked,
+#         or the 8888/host whitelist runtime chain is missing (DRIFT_WHITELIST_REQUIRED=1).
 #   WARN: untracked extra files in tracked deployment directories.
+#         Generated/non-release artifacts (*.pyc, __pycache__, *.bak.*) are ignored.
 #
 # Usage:
 #   ./drift-check.sh [--manifest PATH] [--help]
@@ -23,6 +25,9 @@ readonly EXIT_FAIL=2
 
 BASE_DIR="${DRIFT_BASE_DIR:-/root/route-a-1214}"
 MANIFEST_FILE="${DRIFT_MANIFEST:-${BASE_DIR}/state/deploy-manifest.sha256}"
+WHITELIST_REQUIRED="${DRIFT_WHITELIST_REQUIRED:-1}"
+IPTABLES_BIN="${DRIFT_IPTABLES_BIN:-iptables}"
+HOST_WHITELIST_PORTS=(22 5900 8090 9101)
 
 # Print the header comment block as usage text.
 usage() {
@@ -124,6 +129,42 @@ main() {
     fail_now "manifest has no sha256 entries: $MANIFEST_FILE"
   fi
 
+  # Runtime whitelist chains (security-auth-4 / security-auth-3): a flushed chain or
+  # missing INPUT jump must fail the drift gate, not silently pass.
+  if [[ "$WHITELIST_REQUIRED" == "1" ]]; then
+    local rules port
+    if ! command -v "$IPTABLES_BIN" >/dev/null 2>&1; then
+      failures+=("whitelist runtime check requires $IPTABLES_BIN (set DRIFT_WHITELIST_REQUIRED=0 to skip)")
+    else
+      "$IPTABLES_BIN" -C INPUT -p tcp --dport 8888 -j DSV41_API 2>/dev/null ||
+        failures+=("whitelist INPUT jump missing: tcp/8888 -> DSV41_API")
+      rules="$("$IPTABLES_BIN" -S DSV41_API 2>/dev/null || true)"
+      if [[ -z "$rules" ]]; then
+        failures+=("whitelist chain DSV41_API missing or empty")
+      else
+        grep -q -- '-A DSV41_API -i lo -j ACCEPT' <<<"$rules" || failures+=("whitelist DSV41_API missing '-i lo ACCEPT'")
+        grep -q -- '-A DSV41_API -s 10.0.0.0/8 -j ACCEPT' <<<"$rules" || failures+=("whitelist DSV41_API missing 10.0.0.0/8 ACCEPT")
+        grep -q -- '-A DSV41_API -s 192.168.0.0/16 -j ACCEPT' <<<"$rules" || failures+=("whitelist DSV41_API missing 192.168.0.0/16 ACCEPT")
+        grep -q -- '-A DSV41_API -j DROP' <<<"$rules" || failures+=("whitelist DSV41_API missing DROP")
+      fi
+      for port in "${HOST_WHITELIST_PORTS[@]}"; do
+        "$IPTABLES_BIN" -C INPUT -p tcp --dport "$port" -j DSV41_HOST 2>/dev/null ||
+          failures+=("whitelist INPUT jump missing: tcp/$port -> DSV41_HOST")
+      done
+      rules="$("$IPTABLES_BIN" -S DSV41_HOST 2>/dev/null || true)"
+      if [[ -z "$rules" ]]; then
+        failures+=("whitelist chain DSV41_HOST missing or empty")
+      else
+        grep -Eq -- 'conntrack --ctstate (ESTABLISHED,RELATED|RELATED,ESTABLISHED) -j ACCEPT' <<<"$rules" ||
+          failures+=("whitelist DSV41_HOST missing ESTABLISHED,RELATED ACCEPT")
+        grep -q -- '-A DSV41_HOST -i lo -j ACCEPT' <<<"$rules" || failures+=("whitelist DSV41_HOST missing '-i lo ACCEPT'")
+        grep -q -- '-A DSV41_HOST -s 10.0.0.0/8 -j ACCEPT' <<<"$rules" || failures+=("whitelist DSV41_HOST missing 10.0.0.0/8 ACCEPT")
+        grep -q -- '-A DSV41_HOST -s 192.168.0.0/16 -j ACCEPT' <<<"$rules" || failures+=("whitelist DSV41_HOST missing 192.168.0.0/16 ACCEPT")
+        grep -q -- '-A DSV41_HOST -j DROP' <<<"$rules" || failures+=("whitelist DSV41_HOST missing DROP")
+      fi
+    fi
+  fi
+
   # Untracked files in deployment-owned directories are a warning, not a repair trigger.
   scan_dirs=(
     "$BASE_DIR/scripts"
@@ -138,6 +179,10 @@ main() {
     [[ -d "$directory" ]] || continue
     while IFS= read -r extra; do
       [[ -n "$extra" ]] || continue
+      # Non-release artifacts are excluded from install/manifest: never report them untracked.
+      case "$extra" in
+        */__pycache__/*|*.pyc|*.pyo|*.bak.*) continue ;;
+      esac
       if [[ -z "${seen_paths[$extra]+x}" ]]; then
         warnings+=("untracked file: $extra")
       fi

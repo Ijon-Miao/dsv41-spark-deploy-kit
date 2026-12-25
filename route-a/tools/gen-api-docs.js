@@ -380,7 +380,7 @@ function generate(srcDir) {
   md.push('');
   md.push('## Long-context budget preflight (`POST /v1/tokenize`)');
   md.push('');
-  md.push('`/v1/tokenize` keeps `count`, `max_model_len`, `tokens` (and optional `token_strs`) and adds: `default_max_tokens`, `reply_budget_tokens` = max(0, align2048(context_window) - count - 50), optional body `max_tokens` as `requested_max_tokens` (0 or omitted means the default; invalid values are 400), `requested_max_tokens_fits`, `recommended_max_tokens` = min(default_max_tokens, reply_budget_tokens), `context_pool_tokens` (runtime `TF_DS_WINDOW`; null when unknown), `extent_tokens` = align2048(count + recommended_max_tokens + 50), `max_concurrent_streams_for_prompt` = min(parallel, floor(pool / extent)) (null when pool unknown), `limits_exceeded` (true when the prompt leaves no room or the requested reply exceeds the window; still HTTP 200 so clients can adjust), `align_tokens` = 2048 and `reserve_tokens` = 50. The same budget fields are added to `POST /v1/messages/count_tokens`.');
+  md.push('`/v1/tokenize` keeps `count`, `max_model_len`, `tokens` (and optional `token_strs`) and adds: `default_max_tokens`, `reply_budget_tokens` = max(0, align2048(context_window) - count - 50), optional body `max_tokens` as `requested_max_tokens` (0 or omitted means the default; invalid values are 400), `requested_max_tokens_fits`, `recommended_max_tokens` = min(default_max_tokens, reply_budget_tokens), `context_pool_tokens` (runtime `TF_DS_WINDOW`; null when unknown), `extent_tokens` = align2048(count + recommended_max_tokens + 50), `max_concurrent_streams_for_prompt` = min(parallel, floor(pool / extent)) (null when pool unknown), `limits_exceeded` (true when the prompt leaves no room or the requested reply exceeds the window; still HTTP 200 so clients can adjust), `align_tokens` = 2048 and `reserve_tokens` = 50. `POST /v1/messages/count_tokens` adds only `input_tokens`, `reply_budget_tokens` and `max_concurrent_streams_for_prompt`.');
   md.push('');
   md.push('The formula matches the engine placement (`families/dsv41/lanes.zig:startFill`: `alignForward(prompt + max_new + round_rows + 2, 2048)`, with `round_rows = 48` in the four-node lane). Reference deployment matrix (`context_window` 1,048,576, `context_pool` 2,097,152, `parallel` 16, default max_tokens 32,768):');
   md.push('');
@@ -421,7 +421,9 @@ function generate(srcDir) {
   md.push('');
   md.push('- `401 invalid_api_key`: missing or wrong key on a gated route (all `/v1/*`, `/tokenize`, `/detokenize`, `/models`, `/messages`, `/responses`, `/decisions`, `/dashboard`, `/stats`, and `/metrics` unless `--metrics-open`).');
   md.push('- `400 invalid_request_error`: malformed body or field, including `reasoning_effort` outside 1..100 or a fractional value, and `max_tokens` that is not a non-negative integer.');
+  md.push('- `400 context_length_exceeded`: the rendered prompt leaves no reply room or an explicit `max_tokens` exceeds the aligned window budget (`room = max(0, floor(window/2048)*2048 - prompt - 50)`); omitted `max_tokens` is clamped to the room. Responses streaming failures carry `error.code = "context_length_exceeded"`.');
   md.push('- `503` with `error.code = "draining"` and `Retry-After: 5`: the server is draining; retry after the indicated delay.');
+  md.push('- `503` engine busy: Chat/Completions return 503 `"the engine is busy; retry shortly"` (streaming emits an error event with `type = "server_error"`, `code = "overloaded"`); Anthropic returns `overloaded_error`; tokenize/count_tokens capacity refusals return 503.');
   md.push('');
   const mdBody = md.join('\n');
 

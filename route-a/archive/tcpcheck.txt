@@ -1,0 +1,9 @@
+#!/bin/sh
+# Check IPv4 TCP reachability among the four nodes' enp1s0f0np0 addresses on port 22.
+IPS="192.0.2.1 192.0.2.2 203.0.113.1 198.51.100.2"
+for ip in $IPS; do
+  if timeout 2 bash -c "</dev/tcp/$ip/22" 2>/dev/null; then echo "$(hostname)->$ip OK"; else echo "$(hostname)->$ip FAIL"; fi
+done
+for w in 192.0.2.2 203.0.113.1 198.18.0.1; do
+  ssh -o BatchMode=yes -o ConnectTimeout=5 root@$w 'IPS="192.0.2.1 192.0.2.2 203.0.113.1 198.51.100.2"; for ip in $IPS; do if timeout 2 bash -c "</dev/tcp/$ip/22" 2>/dev/null; then echo "$(hostname)->$ip OK"; else echo "$(hostname)->$ip FAIL"; fi; done'
+done

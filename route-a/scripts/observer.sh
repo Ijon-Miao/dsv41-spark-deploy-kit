@@ -100,6 +100,8 @@ SSH_CMD_TIMEOUT_S = 8
 WORKER_PROBE_INTERVAL_S = 120.0
 SYSTEM_SAMPLE_INTERVAL_S = 300.0
 PROBE_PULL_INTERVAL_S = 120.0
+# After a failed rank3 probe pull, retry sooner than the full pull interval.
+PROBE_RETRY_INTERVAL_S = 60.0
 DUE_TOLERANCE_S = 5.0
 
 S5XX_WINDOW_S = 300.0
@@ -127,7 +129,42 @@ DEFAULT_KVCACHE_QUOTA_GIB = 200
 CLOCK_STRATUM_WARN = 10
 CLOCK_OFFSET_WARN_MS = 100.0
 CLOCK_OFFSET_FAIL_MS = 1000.0
-PROBE_STALE_S = 180.0
+PROBE_STALE_S = 300.0
+# Cold-start grace: route-a takes ~70-140s to become ready on boot; during the
+# bounded starting window startup-state failures are degraded to WARN.
+STACK_START_GRACE_STATE_S = 360.0
+STACK_START_GRACE_BOOT_S = 300.0
+# systemd units stuck in auto-restart with this many restarts are looping.
+HOST_RESTART_LOOP_WARN = 10
+HOST_RESTART_LOOP_HARD = 50
+# Ops liveness thresholds (5min sample cadence).
+RECOVERY_HEARTBEAT_MAX_AGE_S = 900.0
+TIMER_DEFAULT_MAX_AGE_S = 93600.0  # daily timers + 2h slack
+TIMER_MAX_AGE_S = {
+    "dsv41-route-a-recovery.timer": 900.0,
+    "dsv41-route-a-observer.timer": 300.0,
+    "dsv41-cost-sampler.timer": 300.0,
+    "dsv41-prompt-cache-history.timer": 900.0,
+    "dsv41-storage-inventory.timer": TIMER_DEFAULT_MAX_AGE_S,
+    "dsv41-route-a-readiness.timer": TIMER_DEFAULT_MAX_AGE_S,
+    "dsv41-route-a-drift.timer": TIMER_DEFAULT_MAX_AGE_S,
+    "dsv41-ops-health.timer": 3900.0,
+}
+TIMER_NAMES = (
+    "dsv41-route-a-recovery.timer",
+    "dsv41-route-a-observer.timer",
+    "dsv41-route-a-readiness.timer",
+    "dsv41-route-a-drift.timer",
+    "dsv41-cost-sampler.timer",
+    "dsv41-prompt-cache-history.timer",
+    "dsv41-storage-inventory.timer",
+    "dsv41-ops-health.timer",
+)
+TELEMETRY_STREAMS = (
+    ("cost-telemetry", "cost-telemetry", ".jsonl", 300.0),
+    ("cache-history", "cache-history", ".jsonl", 900.0),
+    ("observer", "observer", ".jsonl.gz", 120.0),
+)
 
 KEEP_DAYS_DEFAULT = 14
 MAX_BYTES_DEFAULT = 200 * 1024 * 1024
@@ -145,7 +182,7 @@ EXIT_CODES = {"PASS": 0, "WARN": 1, "FAIL": 2}
 
 CHECK_KEYS = (
     "health", "metrics", "containers", "workers", "http_5xx", "queue",
-    "ttft_p95", "cache_hit", "kvcache", "probe", "clock", "logs", "nv_err", "state",
+    "ttft_p95", "cache_hit", "kvcache", "probe", "clock", "logs", "nv_err", "state", "ops",
 )
 HIST_EDGES = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
 SAMPLE_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.jsonl\.gz$")
@@ -1554,8 +1591,12 @@ def enforce_retention(cfg: Config, now: float) -> list:
 # ---------------------------------------------------------------------------
 # Alerts and evaluation
 # ---------------------------------------------------------------------------
-def add_alert(alerts: list, checks: dict, level: str, name: str, msg: str, check_key: str) -> None:
-    alerts.append({"level": level, "name": name, "msg": _truncate(msg, 240)})
+def add_alert(alerts: list, checks: dict, level: str, name: str, msg: str, check_key: str,
+              detail: str | None = None) -> None:
+    alert = {"level": level, "name": name, "msg": _truncate(msg, 240)}
+    if detail is not None:
+        alert["detail"] = _truncate(detail, 240)
+    alerts.append(alert)
     if check_key in checks and LEVEL_ORDER[level] > LEVEL_ORDER[checks[check_key]]:
         checks[check_key] = level
 
@@ -1601,26 +1642,299 @@ def resolve_now(cfg: Config, fixture: dict | None) -> float:
     return time.time()
 
 
+
+def _boot_uptime_s() -> float | None:
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as handle:
+            return float(handle.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _parse_show_blocks(text: str) -> list:
+    blocks: list = []
+    current: dict = {}
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            if current:
+                blocks.append(current)
+                current = {}
+            continue
+        if "=" in line:
+            key, value = line.split("=", 1)
+            current[key.strip()] = value.strip()
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def _systemctl_bin() -> str:
+    return os.environ.get("OBSERVER_SYSTEMCTL_BIN", "systemctl")
+
+
+def is_stack_starting(stack: dict | None) -> bool:
+    if not isinstance(stack, dict):
+        return False
+    state = str(stack.get("state") or "unknown")
+    if state == "active":
+        return False
+    state_age = stack.get("state_age_s")
+    boot_uptime = stack.get("boot_uptime_s")
+    if state in ("activating", "reloading") and state_age is None:
+        return True
+    if state in ("activating", "reloading") and float(state_age) <= STACK_START_GRACE_STATE_S:
+        return True
+    if boot_uptime is not None and float(boot_uptime) <= STACK_START_GRACE_BOOT_S and state != "active":
+        # Bounded boot grace: only when the service state itself is recent or unknown.
+        if state_age is None or float(state_age) <= STACK_START_GRACE_STATE_S:
+            return True
+    return False
+
+
+def collect_stack_state_live() -> dict:
+    service = os.environ.get("OBSERVER_STACK_SERVICE", "dsv41-route-a.service")
+    uptime_s = _boot_uptime_s()
+    result = {"state": "unknown", "sub_state": "", "state_age_s": None,
+              "boot_uptime_s": uptime_s, "starting": False, "error": None}
+    proc = run_cmd([
+        _systemctl_bin(), "show", "-p", "ActiveState", "-p", "SubState",
+        "-p", "StateChangeTimestampMonotonic", "-p", "ActiveEnterTimestampMonotonic", service,
+    ], timeout=4)
+    if proc.returncode != 0:
+        result["error"] = _truncate(proc.stderr or "systemctl show failed", 120)
+        return result
+    props: dict = {}
+    for line in (proc.stdout or "").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            props[key.strip()] = value.strip()
+    state = props.get("ActiveState") or "unknown"
+    sub_state = props.get("SubState") or ""
+    change_us = 0
+    try:
+        change_us = int(props.get("StateChangeTimestampMonotonic") or 0)
+    except ValueError:
+        change_us = 0
+    state_age = None
+    if change_us > 0:
+        if uptime_s is not None:
+            state_age = round(max(0.0, uptime_s - change_us / 1_000_000.0), 1)
+        else:
+            state_age = round(max(0.0, time.monotonic() - change_us / 1_000_000.0), 1)
+    result.update({"state": state, "sub_state": sub_state, "state_age_s": state_age})
+    result["starting"] = is_stack_starting(result)
+    return result
+
+
+def normalize_fixture_stack(fx_stack: dict | None) -> dict:
+    base = {"state": "active", "sub_state": "running", "state_age_s": 0.0,
+            "boot_uptime_s": 100000.0, "starting": False, "error": None}
+    if isinstance(fx_stack, dict):
+        base.update(fx_stack)
+    if not isinstance(fx_stack, dict) or "starting" not in fx_stack:
+        base["starting"] = is_stack_starting(base)
+    return base
+
+
+def collect_host_units_live() -> dict:
+    result = {"entries": [], "error": None}
+    proc = run_cmd([
+        _systemctl_bin(), "list-units", "--all", "--plain", "--no-legend",
+        "--state=activating,failed", "--no-pager",
+    ], timeout=5)
+    if proc.returncode != 0:
+        result["error"] = _truncate(proc.stderr or "systemctl list-units failed", 120)
+        return result
+    units = []
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split()
+        if parts:
+            units.append(parts[0])
+    units = units[:40]
+    if not units:
+        return result
+    show = run_cmd([
+        _systemctl_bin(), "show", "-p", "Id", "-p", "ActiveState", "-p", "SubState",
+        "-p", "NRestarts", "-p", "Result", *units,
+    ], timeout=6)
+    if show.returncode != 0:
+        result["error"] = _truncate(show.stderr or "systemctl show units failed", 120)
+        return result
+    for block in _parse_show_blocks(show.stdout or ""):
+        nrestarts = _int_or_none(block.get("NRestarts"))
+        result["entries"].append({
+            "unit": block.get("Id") or "?",
+            "active_state": block.get("ActiveState") or "",
+            "sub_state": block.get("SubState") or "",
+            "nrestarts": nrestarts if nrestarts is not None else 0,
+            "result": block.get("Result") or "",
+        })
+    return result
+
+
+def normalize_fixture_host_units(fx_units) -> dict:
+    if isinstance(fx_units, dict):
+        return {"entries": list(fx_units.get("entries") or []), "error": fx_units.get("error")}
+    if isinstance(fx_units, list):
+        return {"entries": list(fx_units), "error": None}
+    return {"entries": [], "error": None}
+
+
+def _latest_mtime(directory: str, suffix: str) -> float | None:
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return None
+    best = None
+    for name in names:
+        if not name.endswith(suffix):
+            continue
+        try:
+            mtime = os.path.getmtime(os.path.join(directory, name))
+        except OSError:
+            continue
+        if best is None or mtime > best:
+            best = mtime
+    return best
+
+
+def collect_ops_live(cfg: Config, now: float) -> dict:
+    ops: dict = {"failed_units": [], "timers": [], "recovery": None, "telemetry": []}
+    uptime_s = _boot_uptime_s()
+    failed_proc = run_cmd([_systemctl_bin(), "--failed", "--no-legend", "--plain", "--no-pager"], timeout=4)
+    if failed_proc.returncode == 0:
+        for line in (failed_proc.stdout or "").splitlines():
+            parts = line.split()
+            if parts:
+                ops["failed_units"].append(parts[0])
+    show = run_cmd([
+        _systemctl_bin(), "show", "-p", "Id", "-p", "ActiveState", "-p", "UnitFileState",
+        "-p", "LastTriggerUSecMonotonic", *TIMER_NAMES,
+    ], timeout=5)
+    blocks = {}
+    if show.returncode == 0:
+        for block in _parse_show_blocks(show.stdout or ""):
+            if block.get("Id"):
+                blocks[block["Id"]] = block
+    for timer in TIMER_NAMES:
+        max_age = TIMER_MAX_AGE_S.get(timer, TIMER_DEFAULT_MAX_AGE_S)
+        block = blocks.get(timer)
+        entry = {"name": timer, "missing": block is None,
+                 "active_state": "", "unit_file_state": "", "last_trigger_age_s": None,
+                 "never_triggered": False, "max_age_s": max_age}
+        if block is not None:
+            entry["active_state"] = block.get("ActiveState") or ""
+            entry["unit_file_state"] = block.get("UnitFileState") or ""
+            try:
+                last_us = int(block.get("LastTriggerUSecMonotonic") or 0)
+            except ValueError:
+                last_us = 0
+            if last_us > 0:
+                if uptime_s is not None:
+                    entry["last_trigger_age_s"] = round(max(0.0, uptime_s - last_us / 1_000_000.0), 1)
+                else:
+                    entry["last_trigger_age_s"] = round(max(0.0, time.monotonic() - last_us / 1_000_000.0), 1)
+            elif uptime_s is not None and uptime_s > max_age:
+                entry["never_triggered"] = True
+        ops["timers"].append(entry)
+
+    rec_path = os.environ.get("OBSERVER_RECOVERY_STATE", os.path.join(cfg.state_dir, "recovery.json"))
+    if os.path.isfile(rec_path):
+        try:
+            with open(rec_path, "r", encoding="utf-8") as handle:
+                doc = json.load(handle)
+            if isinstance(doc, dict):
+                hb = doc.get("last_heartbeat_epoch") or doc.get("updated_epoch") or 0
+                try:
+                    hb = int(hb)
+                except (TypeError, ValueError):
+                    hb = 0
+                age = round(max(0.0, now - hb), 1) if hb > 0 else None
+                inconsistent = []
+                if int(doc.get("last_action_ts") or 0) == 0:
+                    if str(doc.get("last_action_kind") or ""):
+                        inconsistent.append("last_action_kind")
+                    if int(doc.get("last_restart_epoch") or 0) > 0:
+                        inconsistent.append("last_restart_epoch")
+                    if int(doc.get("last_rollback_epoch") or 0) > 0:
+                        inconsistent.append("last_rollback_epoch")
+                ops["recovery"] = {"present": True, "phase": str(doc.get("phase") or "UNKNOWN"),
+                                   "heartbeat_age_s": age, "inconsistent": inconsistent}
+            else:
+                ops["recovery"] = {"present": True, "phase": "UNKNOWN", "heartbeat_age_s": None,
+                                   "inconsistent": [], "error": "not-a-json-object"}
+        except (OSError, ValueError) as exc:
+            ops["recovery"] = {"present": True, "phase": "UNKNOWN", "heartbeat_age_s": None,
+                               "inconsistent": [], "error": _truncate(str(exc), 100)}
+    else:
+        ops["recovery"] = {"present": False, "phase": "MISSING", "heartbeat_age_s": None,
+                           "inconsistent": []}
+
+    for name, directory, suffix, max_age in TELEMETRY_STREAMS:
+        full = os.path.join(cfg.state_dir, directory)
+        mtime = _latest_mtime(full, suffix)
+        if mtime is None:
+            ops["telemetry"].append({"name": name, "present": False, "age_s": None, "max_age_s": max_age})
+        else:
+            ops["telemetry"].append({"name": name, "present": True,
+                                     "age_s": round(max(0.0, now - mtime), 1), "max_age_s": max_age})
+    return ops
+
+
+def build_fixture_ops(fx_ops) -> dict:
+    if not isinstance(fx_ops, dict):
+        return {"failed_units": [], "timers": [], "recovery": None, "telemetry": []}
+    ops: dict = {"failed_units": list(fx_ops.get("failed_units") or []),
+                 "timers": list(fx_ops.get("timers") or []),
+                 "recovery": fx_ops.get("recovery"),
+                 "telemetry": list(fx_ops.get("telemetry") or [])}
+    if isinstance(ops["recovery"], dict):
+        rec = dict(ops["recovery"])
+        rec.setdefault("present", True)
+        rec.setdefault("phase", "HEALTHY")
+        rec.setdefault("inconsistent", [])
+        ops["recovery"] = rec
+    for timer in ops["timers"]:
+        if isinstance(timer, dict) and "name" in timer:
+            timer.setdefault("max_age_s", TIMER_MAX_AGE_S.get(str(timer.get("name")), TIMER_DEFAULT_MAX_AGE_S))
+    telemetry = []
+    for entry in ops["telemetry"]:
+        if isinstance(entry, dict):
+            item = dict(entry)
+            item.setdefault("present", True)
+            item.setdefault("max_age_s", 300.0)
+            telemetry.append(item)
+    ops["telemetry"] = telemetry
+    return ops
+
+
 def evaluate_alerts(cfg: Config, state: dict, now: float, *, health: dict, metrics_res: dict,
                     snapshot: dict | None, missing: list, parse_errors: int, delta: dict | None,
                     prev_snapshot: dict | None, docker: dict, sys_fresh: dict | None,
-                    events: list, prev_clock: dict | None = None) -> tuple[list, dict, dict, dict]:
+                    events: list, prev_clock: dict | None = None,
+                    stack: dict | None = None, host_units: dict | None = None,
+                    ops: dict | None = None) -> tuple[list, dict, dict, dict]:
     alerts: list = []
     checks = {key: "PASS" for key in CHECK_KEYS}
     extra: dict = {}
+    starting = is_stack_starting(stack)
+    start_prefix = "stack starting: " if starting else ""
 
     # health
     if health.get("error") or int(health.get("code", 0)) != 200:
-        add_alert(alerts, checks, "FAIL", "health", f"health HTTP {health.get('code')} error={health.get('error')}", "health")
+        add_alert(alerts, checks, "WARN" if starting else "FAIL", "health",
+                  f"{start_prefix}health HTTP {health.get('code')} error={health.get('error')}", "health")
     elif not health.get("body_valid") or not health.get("status"):
         add_alert(alerts, checks, "WARN", "health_body", "health 200 but status missing/invalid JSON", "health")
 
     # metrics
     if int(metrics_res.get("code", 0)) != 200:
-        add_alert(alerts, checks, "FAIL", "metrics",
-                  f"metrics HTTP {metrics_res.get('code')} auth={metrics_res.get('auth')} error={metrics_res.get('error')}", "metrics")
+        add_alert(alerts, checks, "WARN" if starting else "FAIL", "metrics",
+                  f"{start_prefix}metrics HTTP {metrics_res.get('code')} auth={metrics_res.get('auth')} error={metrics_res.get('error')}", "metrics")
     elif snapshot is None or missing:
-        add_alert(alerts, checks, "FAIL", "metrics_missing", "missing required series: " + ",".join(missing), "metrics")
+        add_alert(alerts, checks, "WARN" if starting else "FAIL", "metrics_missing",
+                  f"{start_prefix}missing required series: " + ",".join(missing), "metrics")
     elif parse_errors > 0:
         add_alert(alerts, checks, "WARN", "metrics_parse", f"metrics text parse errors={parse_errors}", "metrics")
     if snapshot is not None and _bucket_schema_changed(prev_snapshot, snapshot):
@@ -1725,8 +2039,8 @@ def evaluate_alerts(cfg: Config, state: dict, now: float, *, health: dict, metri
     if docker.get("error"):
         add_alert(alerts, checks, "WARN", "docker_unavailable", f"local docker inspect failed: {_truncate(docker.get('error'), 100)}", "containers")
     elif docker.get("state") != "running":
-        add_alert(alerts, checks, "FAIL", "container_not_running",
-                  f"local container {cfg.container} state={docker.get('state')}", "containers")
+        add_alert(alerts, checks, "WARN" if starting else "FAIL", "container_not_running",
+                  f"{start_prefix}local container {cfg.container} state={docker.get('state')}", "containers")
     workers_state = state.get("workers") or {}
     for host in cfg.workers:
         res = workers_state.get(host)
@@ -1740,7 +2054,8 @@ def evaluate_alerts(cfg: Config, state: dict, now: float, *, health: dict, metri
         if container_state in ("unknown", "", None):
             add_alert(alerts, checks, "WARN", "worker_probe_failed", f"{host}: container state unknown", "workers")
         elif container_state != "running":
-            add_alert(alerts, checks, "FAIL", "container_not_running", f"{host} container state={container_state}", "containers")
+            add_alert(alerts, checks, "WARN" if starting else "FAIL", "container_not_running",
+                      f"{start_prefix}{host} container state={container_state}", "containers")
 
     restart_events = [event for event in events if event.get("type") == "restart"]
     if restart_events:
@@ -1809,8 +2124,20 @@ def evaluate_alerts(cfg: Config, state: dict, now: float, *, health: dict, metri
             add_alert(alerts, checks, "WARN", "log_warn_increment", f"log warn lines in last 5m: {warn_total}", "logs")
         nv = sys_fresh.get("nv_err_no_memory_5m") or {}
         nv_total = sum(int(v or 0) for v in nv.values() if isinstance(v, (int, float)))
+        nv_parts = []
+        for nv_key in sorted(nv.keys(), key=str):
+            nv_val = nv.get(nv_key)
+            if not isinstance(nv_val, (int, float)):
+                continue
+            nv_label = str(nv_key)
+            if not nv_label.startswith("rank"):
+                nv_label = rank_label_for(cfg, nv_label)
+            nv_parts.append(f"{nv_label}={int(nv_val)}")
+        nv_detail = " ".join(nv_parts)
         if nv_total > 0:
-            add_alert(alerts, checks, "WARN", "nv_err_no_memory", f"NV_ERR_NO_MEMORY lines in last 5m: {nv_total}", "nv_err")
+            add_alert(alerts, checks, "WARN", "nv_err_no_memory",
+                      f"NV_ERR_NO_MEMORY lines in last 5m: {nv_total} [{nv_detail or 'rank detail unavailable'}; known FE boot-load SKU phenomenon, not OOM unless Xid/OOMKilled]",
+                      "nv_err", detail=nv_detail)
 
     # rank3 external probe
     ps = state.get("probe") or {}
@@ -1833,6 +2160,103 @@ def evaluate_alerts(cfg: Config, state: dict, now: float, *, health: dict, metri
             add_alert(alerts, checks, "WARN", "probe_warn",
                       f"rank3 probe WARN: health={last_probe.get('health_code')}/{last_probe.get('health_status')} models={last_probe.get('models_code')}", "probe")
     extra["probe"] = probe_info
+    extra["stack"] = {"state": (stack or {}).get("state"), "sub_state": (stack or {}).get("sub_state"),
+                      "state_age_s": (stack or {}).get("state_age_s"),
+                      "boot_uptime_s": (stack or {}).get("boot_uptime_s"), "starting": starting}
+
+    # Host systemd units in activating/failed loops (e.g. OEM VNC/agent units).
+    units_block = host_units or {}
+    loop_units = []
+    for entry in units_block.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        nrestarts = entry.get("nrestarts")
+        if not isinstance(nrestarts, (int, float)):
+            continue
+        active_state = entry.get("active_state")
+        sub_state = entry.get("sub_state")
+        if ((active_state == "activating" and sub_state == "auto-restart" and nrestarts >= HOST_RESTART_LOOP_WARN)
+                or nrestarts >= HOST_RESTART_LOOP_HARD):
+            loop_units.append(f"{entry.get('unit') or '?'}(NRestarts={int(nrestarts)})")
+    if loop_units:
+        add_alert(alerts, checks, "WARN", "unit_restart_loop",
+                  "systemd units in restart loop: " + ", ".join(loop_units[:8]), "ops",
+                  detail=";".join(loop_units[:8]))
+    extra["host_units"] = {"entries": len(units_block.get("entries") or []),
+                           "loop_units": loop_units[:8],
+                           "error": units_block.get("error")}
+
+    # Ops liveness: failed units, timers, recovery controller heartbeat, telemetry freshness.
+    ops_block = ops or {}
+    ops_summary: dict = {}
+    failed_units = [str(u) for u in (ops_block.get("failed_units") or []) if str(u)]
+    ops_summary["failed_units"] = failed_units[:12]
+    if failed_units:
+        add_alert(alerts, checks, "WARN", "ops_failed_units",
+                  "failed systemd units: " + ", ".join(failed_units[:8]), "ops")
+    bad_timers = []
+    for entry in ops_block.get("timers") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or entry.get("unit") or "?")
+        reasons = []
+        if entry.get("missing"):
+            reasons.append("missing")
+        active_state = entry.get("active_state")
+        if active_state and active_state != "active":
+            reasons.append(f"state={active_state}")
+        unit_file_state = entry.get("unit_file_state")
+        if unit_file_state and unit_file_state not in ("enabled", "static", "enabled-runtime"):
+            reasons.append(f"enabled={unit_file_state}")
+        max_age = entry.get("max_age_s", TIMER_MAX_AGE_S.get(name, TIMER_DEFAULT_MAX_AGE_S))
+        age = entry.get("last_trigger_age_s")
+        if entry.get("never_triggered"):
+            reasons.append("never_triggered")
+        elif isinstance(age, (int, float)) and isinstance(max_age, (int, float)) and age > max_age:
+            reasons.append(f"age={age:.0f}s>{max_age:.0f}s")
+        if reasons:
+            bad_timers.append(f"{name}({','.join(reasons)})")
+    ops_summary["bad_timers"] = bad_timers[:12]
+    if bad_timers:
+        add_alert(alerts, checks, "WARN", "ops_timer",
+                  "timer liveness: " + ", ".join(bad_timers[:6]), "ops",
+                  detail=";".join(bad_timers[:6]))
+    recovery = ops_block.get("recovery")
+    if isinstance(recovery, dict):
+        ops_summary["recovery"] = recovery
+        if not recovery.get("present", True):
+            add_alert(alerts, checks, "WARN", "recovery_state_missing",
+                      "recovery controller state/recovery.json missing", "ops")
+        else:
+            hb_age = recovery.get("heartbeat_age_s")
+            phase = recovery.get("phase", "UNKNOWN")
+            if isinstance(hb_age, (int, float)) and hb_age > RECOVERY_HEARTBEAT_MAX_AGE_S:
+                add_alert(alerts, checks, "WARN", "recovery_controller_stale",
+                          f"recovery controller heartbeat stale {hb_age:.0f}s > {RECOVERY_HEARTBEAT_MAX_AGE_S:.0f}s (phase={phase})",
+                          "ops")
+            inconsistent = recovery.get("inconsistent") or []
+            if inconsistent:
+                add_alert(alerts, checks, "WARN", "recovery_state_inconsistent",
+                          "recovery.json last_action_ts=0 but " + ",".join(str(x) for x in inconsistent) + " set",
+                          "ops")
+    stale_telemetry = []
+    for entry in ops_block.get("telemetry") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "?")
+        max_age = entry.get("max_age_s", 300.0)
+        age = entry.get("age_s")
+        if not entry.get("present", True):
+            stale_telemetry.append(f"{name}(missing)")
+        elif isinstance(age, (int, float)) and isinstance(max_age, (int, float)) and age > max_age:
+            stale_telemetry.append(f"{name}(age={age:.0f}s>{max_age:.0f}s)")
+    ops_summary["telemetry"] = ops_block.get("telemetry") or []
+    ops_summary["stale_telemetry"] = stale_telemetry
+    if stale_telemetry:
+        add_alert(alerts, checks, "WARN", "ops_telemetry_stale",
+                  "telemetry freshness: " + ", ".join(stale_telemetry[:6]), "ops",
+                  detail=";".join(stale_telemetry[:6]))
+    extra["ops"] = ops_summary
     return alerts, checks, extra, clock_info
 
 
@@ -1861,6 +2285,14 @@ def run_cycle(cfg: Config, fixture: dict | None = None, write: bool = True, forc
     due_worker = due(state.get("last_worker_ts"), WORKER_PROBE_INTERVAL_S, now, force_collect)
     due_probe = due(state.get("last_probe_pull_ts"), PROBE_PULL_INTERVAL_S, now, force_collect)
     due_worker_probe = due_worker or due_system
+
+    # 0) route-a service start state (cold-start grace detection)
+    if fixture is not None:
+        stack = normalize_fixture_stack(
+            fixture.get("stack") if fixture.get("stack") is not None else fixture.get("service")
+        )
+    else:
+        stack = collect_stack_state_live()
 
     # 1) health + metrics (always fresh)
     if fixture is not None:
@@ -1935,19 +2367,27 @@ def run_cycle(cfg: Config, fixture: dict | None = None, write: bool = True, forc
         state["workers"] = fresh_workers
         state["last_worker_ts"] = now
 
-    # 5) system / clock (every 5min)
+    # 5) system / clock / host units / ops liveness (every 5min)
     sys_fresh = None
     prev_clock = state.get("clock")
     if due_system:
         if fixture is not None:
             sys_fresh = build_fixture_system(fixture.get("system") or {}, fresh_workers if due_worker_probe else (state.get("workers") or {}), cfg, now)
             clock_block = normalize_fixture_clock(fixture.get("clock") or {}, now)
+            host_units = normalize_fixture_host_units(fixture.get("host_units"))
+            ops_block = build_fixture_ops(fixture.get("ops"))
         else:
             sys_fresh = collect_system_live(cfg, fresh_workers if due_worker_probe else (state.get("workers") or {}), now)
             clock_block = collect_clock_live(cfg, now)
+            host_units = collect_host_units_live()
+            ops_block = collect_ops_live(cfg, now)
         state["system"] = sys_fresh
         state["clock"] = clock_block
+        state["host_units"] = host_units
+        state["ops"] = ops_block
         state["last_system_ts"] = now
+    host_units = state.get("host_units") or {"entries": [], "error": None}
+    ops_block = state.get("ops") or {"failed_units": [], "timers": [], "recovery": None, "telemetry": []}
 
     # 6) rank3 probe pull (every 2min)
     probe_sample_block = None
@@ -1963,7 +2403,11 @@ def run_cycle(cfg: Config, fixture: dict | None = None, write: bool = True, forc
         ps["pulled_at"] = now
         ps["pull_error"] = pull.get("error")
         state["probe"] = ps
-        state["last_probe_pull_ts"] = now
+        if pull.get("error"):
+            # Retry a failed pull after PROBE_RETRY_INTERVAL_S (60s), not the full 120s interval.
+            state["last_probe_pull_ts"] = now - (PROBE_PULL_INTERVAL_S - PROBE_RETRY_INTERVAL_S)
+        else:
+            state["last_probe_pull_ts"] = now
         probe_sample_block = summarize_probe_state(ps, now)
 
     # 7) evaluate alerts
@@ -1971,6 +2415,7 @@ def run_cycle(cfg: Config, fixture: dict | None = None, write: bool = True, forc
         cfg, state, now, health=health, metrics_res=metrics_res, snapshot=snapshot,
         missing=missing, parse_errors=parse_errors, delta=delta, prev_snapshot=prev_snapshot,
         docker=docker, sys_fresh=sys_fresh, events=events, prev_clock=prev_clock,
+        stack=stack, host_units=host_units, ops=ops_block,
     )
     alerts = alerts + eval_alerts
     for key, val in eval_checks.items():
@@ -2001,6 +2446,10 @@ def run_cycle(cfg: Config, fixture: dict | None = None, write: bool = True, forc
         record["sys"] = sys_for_sample
     if due_probe and probe_sample_block is not None:
         record["probe"] = probe_sample_block
+    if extra.get("stack") and (extra["stack"].get("starting") or extra["stack"].get("state") not in (None, "active")):
+        record["stack"] = extra["stack"]
+    if due_system and extra.get("ops") is not None:
+        record["ops"] = extra["ops"]
     if events:
         record["events"] = events
     record["alerts"] = alerts
@@ -2035,6 +2484,9 @@ def run_cycle(cfg: Config, fixture: dict | None = None, write: bool = True, forc
         "workers_due": due_worker_probe,
         "system_due": due_system,
         "probe_due": due_probe,
+        "stack": extra.get("stack"),
+        "ops": extra.get("ops"),
+        "host_units": extra.get("host_units"),
     }
 
     sample_file = None
@@ -2135,7 +2587,8 @@ def make_fixture(*, now: float, req: dict | None = None, waiting: int = 0, runni
                  health: dict | None = None, docker: dict | None = None,
                  local_kv: dict | None = None, workers: dict | None = None,
                  system: dict | None = None, clock: dict | None = None,
-                 probe_lines: list | None = None, probe_error: str | None = None) -> dict:
+                 probe_lines: list | None = None, probe_error: str | None = None,
+                 stack: dict | None = None, host_units=None, ops: dict | None = None) -> dict:
     default_docker = {"state": "running", "restart_count": 0,
                       "started_at": "2026-12-24T12:00:00Z", "quota_gib": None}
     if docker:
@@ -2177,6 +2630,12 @@ def make_fixture(*, now: float, req: dict | None = None, waiting: int = 0, runni
         fixture["clock"] = clock
     if probe_error is not None:
         fixture["probe_error"] = probe_error
+    if stack is not None:
+        fixture["stack"] = stack
+    if host_units is not None:
+        fixture["host_units"] = host_units
+    if ops is not None:
+        fixture["ops"] = ops
     return fixture
 
 
@@ -2569,6 +3028,90 @@ def run_self_test() -> int:
         r = run_cycle(cfg, fixture=fx, write=True)
         line = format_summary("OBSERVER", r)
         check("summary_format", line.startswith("OBSERVER PASS") and "alerts=none" in line, line[:160])
+
+        # 20) cold-start grace: activating stack degrades startup failures to WARN (exit 1)
+        cfg = cfg_for("stackstart")
+        fx = make_fixture(now=base_now, req={("file-1", "200"): 10}, prompt=1000, cached=500,
+                          health={"code": 0, "body": "", "error": "conn_refused"},
+                          metrics_override={"code": 0, "text": "", "auth": "none", "error": "conn_refused"},
+                          docker={"state": "unknown", "restart_count": None, "started_at": None, "quota_gib": None,
+                                  "error": "No such object"},
+                          stack={"state": "activating", "sub_state": "start", "state_age_s": 5.0,
+                                 "boot_uptime_s": 20.0})
+        r = run_cycle(cfg, fixture=fx, write=True)
+        names_levels = {(a["name"], a["level"]) for a in r["alerts"]}
+        check("stack_starting_warn", r["level"] == "WARN" and r["exit_code"] == 1
+              and ("health", "WARN") in names_levels and ("metrics", "WARN") in names_levels
+              and not any(a["level"] == "FAIL" for a in r["alerts"]), str(r["alerts"]))
+        check("stack_starting_flag", r["status"]["summary"]["stack"]["starting"] is True,
+              str(r["status"]["summary"].get("stack")))
+
+        # 21) expired grace (failed state, old state age) remains FAIL
+        cfg = cfg_for("stackexpired")
+        fx = make_fixture(now=base_now, req={("file-1", "200"): 10}, prompt=1000, cached=500,
+                          health={"code": 500, "body": "", "error": "http_500"},
+                          stack={"state": "failed", "sub_state": "failed", "state_age_s": 1000.0,
+                                 "boot_uptime_s": 5000.0})
+        r = run_cycle(cfg, fixture=fx, write=True)
+        check("stack_grace_expired_fail", r["level"] == "FAIL"
+              and any(a["name"] == "health" and a["level"] == "FAIL" for a in r["alerts"]), str(r["alerts"]))
+
+        # 22) host systemd unit restart loop -> WARN unit_restart_loop
+        cfg = cfg_for("loopingunits")
+        fx = make_fixture(now=base_now, req={("file-1", "200"): 10}, prompt=1000, cached=500,
+                          host_units=[{"unit": "vncserver@1.service", "active_state": "activating",
+                                       "sub_state": "auto-restart", "nrestarts": 1147, "result": "exit-code"},
+                                      {"unit": "hdmi-vnc.service", "active_state": "active",
+                                       "sub_state": "running", "nrestarts": 1, "result": "success"}])
+        r = run_cycle(cfg, fixture=fx, write=True)
+        check("unit_restart_loop_warn", r["level"] == "WARN"
+              and any(a["name"] == "unit_restart_loop" and "vncserver@1.service" in a["msg"] for a in r["alerts"]),
+              str(r["alerts"]))
+
+        # 23) rank3 probe stale threshold 300s (250s is fresh) + failed pull retries at 60s
+        cfg = cfg_for("probe250")
+        fresh_line = json.dumps({"ts": base_now - 250, "host": "spark4", "level": "PASS",
+                                 "health": {"code": 200, "status": "ok"}, "models": {"code": 401}})
+        fx = make_fixture(now=base_now, req={("file-1", "200"): 10}, prompt=1000, cached=500, probe_lines=[fresh_line])
+        r = run_cycle(cfg, fixture=fx, write=True)
+        check("probe_250s_not_stale", all(a["name"] != "probe_stale" for a in r["alerts"]), str(r["alerts"]))
+
+        cfg = cfg_for("proberetry")
+        fx = make_fixture(now=base_now, req={("file-1", "200"): 10}, prompt=1000, cached=500, probe_error="ssh_timeout")
+        r = run_cycle(cfg, fixture=fx, write=True)
+        check("probe_retry_first", any(a["name"] == "probe_pull_failed" for a in r["alerts"]), str(r["alerts"]))
+        r30 = run_cycle(cfg, fixture=make_fixture(now=base_now + 30, req={("file-1", "200"): 10}, prompt=1000, cached=500), write=True)
+        r65 = run_cycle(cfg, fixture=make_fixture(now=base_now + 65, req={("file-1", "200"): 10}, prompt=1000, cached=500), write=True)
+        check("probe_retry_60s", r30["status"]["summary"]["probe_due"] is False
+              and r65["status"]["summary"]["probe_due"] is True,
+              "r30=%s r65=%s" % (r30["status"]["summary"]["probe_due"], r65["status"]["summary"]["probe_due"]))
+
+        # 24) ops liveness: failed unit / stale timer / stale recovery / stale telemetry
+        cfg = cfg_for("opsalerts")
+        fx = make_fixture(now=base_now, req={("file-1", "200"): 10}, prompt=1000, cached=500,
+                          ops={"failed_units": ["dsv41-cost-sampler.service"],
+                               "timers": [{"name": "dsv41-route-a-observer.timer", "active_state": "inactive",
+                                           "unit_file_state": "enabled", "last_trigger_age_s": 400.0}],
+                               "recovery": {"present": True, "phase": "HEALTHY", "heartbeat_age_s": 1000.0,
+                                            "inconsistent": ["last_action_kind"]},
+                               "telemetry": [{"name": "cost-telemetry", "age_s": 450.0, "present": True, "max_age_s": 300.0}]})
+        r = run_cycle(cfg, fixture=fx, write=True)
+        names = {a["name"] for a in r["alerts"]}
+        check("ops_liveness_alerts", {"ops_failed_units", "ops_timer", "recovery_controller_stale",
+                                      "recovery_state_inconsistent", "ops_telemetry_stale"} <= names
+              and r["level"] == "WARN", str(r["alerts"]))
+
+        # 25) nv_err alert carries per-rank detail
+        cfg = cfg_for("nvdetail")
+        fx = make_fixture(now=base_now, req={("file-1", "200"): 10}, prompt=1000, cached=500,
+                          system={"logs": {"rank0": {"errors": 0, "warns": 0}},
+                                  "nv_err_no_memory_5m": {"rank0": 1, "rank3": 2}},
+                          workers={})
+        r = run_cycle(cfg, fixture=fx, write=True)
+        nv_alert = next((a for a in r["alerts"] if a["name"] == "nv_err_no_memory"), None)
+        check("nv_err_per_rank_detail", nv_alert is not None and "rank0=1" in nv_alert["msg"]
+              and "rank3=2" in nv_alert["msg"] and nv_alert.get("detail") == "rank0=1 rank3=2",
+              str(nv_alert))
 
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

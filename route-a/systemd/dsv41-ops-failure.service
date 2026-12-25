@@ -1,0 +1,20 @@
+[Unit]
+Description=Record route-a ops/cost/capacity timer failure event and failed-unit snapshot (no direct action)
+Documentation=file:///root/route-a-1214/README.md
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+ConditionPathExists=/root/route-a-1214/scripts/ops-alert.sh
+# OnFailure target only: appends a JSONL record to logs/ops-alerts.jsonl and emits a
+# daemon.err syslog line. It never restarts, stops, or otherwise mutates services.
+ExecStart=/root/route-a-1214/scripts/ops-alert.sh
+TimeoutStartSec=30
+Nice=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

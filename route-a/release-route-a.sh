@@ -51,6 +51,8 @@ readonly ROUTE_A_ITEMS=(release-route-a.sh start.sh stop.sh rollback.sh start-sw
 readonly ROUTE_A_REQUIRED_FILES=(
   release-route-a.sh start.sh stop.sh rollback.sh start-switchless.sh README.md
   scripts/local.sh scripts/config.sh scripts/drift-check.sh
+  scripts/ops-alert.sh scripts/ops-health.sh
+  ops/dsv41-api-whitelist.sh ops/dsv41-host-whitelist.sh
   tools/gen-api-docs.js tools/docs-check.sh
   docs/api-reference.md docs/openapi.json
   systemd/dsv41-route-a.service
@@ -90,6 +92,15 @@ readonly REQUIRED_CLUSTER_UNITS=(
   dsv41-storage-inventory.timer
 )
 readonly REQUIRED_RANK3_UNITS=(dsv41-route-a-probe.service dsv41-route-a-probe.timer)
+readonly REQUIRED_OPS_UNITS=(
+  dsv41-ops-failure.service
+  dsv41-ops-health.service
+  dsv41-ops-health.timer
+  dsv41-api-whitelist.service
+  dsv41-host-whitelist.service
+)
+readonly AUX_TIMERS=(dsv41-ops-health.timer)
+readonly WHITELIST_UNITS=(dsv41-api-whitelist.service dsv41-host-whitelist.service)
 
 readonly DISK_HEADROOM_PERCENT=10
 readonly DISK_HEADROOM_FLOOR_GIB=5
@@ -127,6 +138,9 @@ MODIFIED=0
 PREVIOUS_RECOVERY_TIMER_ENABLED=0
 PREVIOUS_RECOVERY_TIMER_ACTIVE=0
 RANK3_PROBE_STATUS="skipped"
+SNAPSHOT_ENGINE_VERSION=""
+SNAPSHOT_ENGINE_VERSION_SOURCE=""
+SNAPSHOT_ENGINE_VERSION_STATUS="missing"
 TIMERS_ENABLED=()
 FINAL_ERRORS=()
 
@@ -417,7 +431,7 @@ preflight_payload_structure() {
   done
   [[ -d "$PAYLOAD_DIR/engine" ]] || missing+=("engine/")
   [[ -d "$PAYLOAD_DIR/gate-logs" ]] || missing+=("gate-logs/")
-  for unit in "${REQUIRED_CLUSTER_UNITS[@]}" "${REQUIRED_RANK3_UNITS[@]}"; do
+  for unit in "${REQUIRED_CLUSTER_UNITS[@]}" "${REQUIRED_RANK3_UNITS[@]}" "${REQUIRED_OPS_UNITS[@]}"; do
     [[ -f "$route_a/systemd/$unit" ]] || missing+=("systemd/$unit")
   done
   [[ -f "$route_a/scripts/external-probe.sh" ]] || missing+=("scripts/external-probe.sh")
@@ -438,7 +452,7 @@ preflight_payload_structure() {
   if (( ${#missing[@]} > 0 || ${#symlinks[@]} > 0 )); then
     add_fail payload_structure "" "missing=[${missing[*]:-}] symlinks=[${symlinks[*]:-}]"
   else
-    add_pass payload_structure "" "route-a/, engine/, gate-logs/ and ${#REQUIRED_CLUSTER_UNITS[@]} cluster + ${#REQUIRED_RANK3_UNITS[@]} rank3 unit files present"
+    add_pass payload_structure "" "route-a/, engine/, gate-logs/ and ${#REQUIRED_CLUSTER_UNITS[@]} cluster + ${#REQUIRED_RANK3_UNITS[@]} rank3 + ${#REQUIRED_OPS_UNITS[@]} ops/whitelist unit files present"
   fi
 }
 
@@ -461,8 +475,9 @@ preflight_payload_syntax() {
   )
   while IFS= read -r file; do
     [[ -n "$file" ]] || continue
-    py_count=$((py_count + 1))
     rel="${file#"$route_a"/}"
+    is_non_release_artifact "$rel" && continue
+    py_count=$((py_count + 1))
     if [[ -z "$PYTHON_BIN" ]]; then
       failed+=("py:$rel (no python interpreter)")
     elif ! "$PYTHON_BIN" -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")' "$file" >/dev/null 2>&1; then
@@ -486,8 +501,9 @@ verify_payload_python_compile() {
   temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/route-a-pycompile.XXXXXX")" || return 1
   while IFS= read -r file; do
     [[ -n "$file" ]] || continue
-    count=$((count + 1))
     rel="${file#"$route_a"/}"
+    is_non_release_artifact "$rel" && continue
+    count=$((count + 1))
     if [[ -z "$PYTHON_BIN" ]]; then
       failed+=("py:$rel (no python interpreter)")
       break
@@ -1256,6 +1272,7 @@ old_base=@OLD_BASE@
 etc=@ETC_SYSTEMD@
 if [[ -f "$old_base/systemd/dsv41-flash-uncensored.service" ]]; then emit OLD_UNIT_STATE ok; else emit OLD_UNIT_STATE missing; fi
 if [[ -f "$old_base/systemd/dsv41-api-whitelist.service" ]]; then emit WHITELIST_UNIT_STATE ok; else emit WHITELIST_UNIT_STATE missing; fi
+if [[ -f "$old_base/ops/dsv41-api-whitelist.sh" ]]; then emit WHITELIST_SCRIPT_STATE ok; else emit WHITELIST_SCRIPT_STATE missing; fi
 if [[ -f "$base/systemd/dsv41-flash-uncensored.rollback-env.conf" ]]; then emit ROLLBACK_DROPIN_STATE ok; else emit ROLLBACK_DROPIN_STATE missing; fi
 if [[ -e "$etc/dsv41-flash-uncensored.service" ]]; then emit ETC_OLD_UNIT_STATE ok; else emit ETC_OLD_UNIT_STATE missing; fi
 emit NODE_DONE 1
@@ -1543,6 +1560,7 @@ check_rollback_assets() {
 
   [[ "$(fact rank0 OLD_UNIT_STATE)" == "ok" ]] || missing+=("$OLD_DEPLOY_BASE/systemd/dsv41-flash-uncensored.service")
   [[ "$(fact rank0 WHITELIST_UNIT_STATE)" == "ok" ]] || missing+=("$OLD_DEPLOY_BASE/systemd/dsv41-api-whitelist.service")
+  [[ "$(fact rank0 WHITELIST_SCRIPT_STATE)" == "ok" ]] || missing+=("$OLD_DEPLOY_BASE/ops/dsv41-api-whitelist.sh")
   [[ "$(fact rank0 ROLLBACK_DROPIN_STATE)" == "ok" ]] || missing+=("$BASE_DIR/systemd/dsv41-flash-uncensored.rollback-env.conf")
   [[ "$(fact rank0 ETC_OLD_UNIT_STATE)" == "ok" ]] || missing+=("$ETC_SYSTEMD_DIR/dsv41-flash-uncensored.service")
   [[ -f "$PAYLOAD_DIR/route-a/systemd/dsv41-flash-uncensored.rollback-env.conf" ]] ||
@@ -1551,7 +1569,7 @@ check_rollback_assets() {
   if (( ${#missing[@]} > 0 )); then
     add_fail rollback_assets rank0 "missing rollback assets: ${missing[*]}"
   else
-    add_pass rollback_assets rank0 "old unit, rollback drop-in, whitelist unit and /etc old unit link present"
+    add_pass rollback_assets rank0 "old unit, rollback drop-in, whitelist unit/script and /etc old unit link present"
   fi
 }
 
@@ -1712,11 +1730,13 @@ run_preflight() {
   detect_python
   if (( ENGINE_ONLY == 1 )); then
     evaluate_payload_config "$PAYLOAD_DIR/route-a"
+    resolve_snapshot_engine_version
     preflight_engine_only
     return 0
   fi
   preflight_payload_structure
   evaluate_payload_config "$PAYLOAD_DIR/route-a"
+  resolve_snapshot_engine_version
   preflight_payload_engine
   preflight_payload_syntax
   preflight_gate
@@ -1736,6 +1756,120 @@ file_mode_for() {
   else
     printf '0644\n'
   fi
+}
+
+
+# True when a relative path is a generated/non-release artifact that must never
+# be installed, manifested, or counted as drift (bytecode, editor/backup copies).
+# Args: $1 — relative path.
+is_non_release_artifact() {
+  local rel="${1#./}"
+
+  case "$rel" in
+    */__pycache__/*|__pycache__/*) return 0 ;;
+  esac
+  case "${rel##*/}" in
+    *.pyc|*.pyo|*.bak.*) return 0 ;;
+  esac
+  return 1
+}
+
+# Print absolute installed paths for the payload route-a allowlist (BASE items only).
+# Skips hidden/VCS/mimosa paths and non-release artifacts; never scans BASE itself,
+# so external files written under BASE are never absorbed into the manifest.
+payload_route_a_paths() {
+  local route_a="$PAYLOAD_DIR/route-a"
+  local item source file rel
+
+  for item in "${ROUTE_A_ITEMS[@]}"; do
+    source="$route_a/$item"
+    if [[ -d "$source" ]]; then
+      while IFS= read -r file; do
+        [[ -n "$file" ]] || continue
+        rel="${file#"$source"/}"
+        case "$rel" in .*|*/.git/*|*/.mimosa/*) continue ;; esac
+        is_non_release_artifact "$rel" && continue
+        printf '%s\n' "$BASE_DIR/$item/$rel"
+      done < <(find "$source" -type f -print | LC_ALL=C sort)
+    elif [[ -f "$source" ]]; then
+      printf '%s\n' "$BASE_DIR/$item"
+    fi
+  done
+}
+
+# Print all managed installed paths: payload route-a allowlist + payload engine
+# files mapped to BASE/engine + payload systemd units installed under ETC.
+payload_managed_paths() {
+  local route_a="$PAYLOAD_DIR/route-a"
+  local file rel unit_file unit_name
+
+  payload_route_a_paths
+  if [[ -d "$PAYLOAD_DIR/engine" ]]; then
+    while IFS= read -r file; do
+      [[ -n "$file" ]] || continue
+      rel="${file#"$PAYLOAD_DIR/engine"/}"
+      is_non_release_artifact "$rel" && continue
+      printf '%s\n' "$BASE_DIR/engine/$rel"
+    done < <(find "$PAYLOAD_DIR/engine" -type f -print | LC_ALL=C sort)
+  fi
+  if [[ -d "$route_a/systemd" ]]; then
+    while IFS= read -r unit_file; do
+      [[ -n "$unit_file" ]] || continue
+      unit_name="$(basename -- "$unit_file")"
+      printf '%s\n' "$ETC_SYSTEMD_DIR/$unit_name"
+    done < <(find "$route_a/systemd" -maxdepth 1 -type f \( -name '*.service' -o -name '*.timer' \) -print | LC_ALL=C sort)
+  fi
+}
+
+# Resolve and validate the manual snapshot_engine_version constant from the
+# payload patch/metadata or RELEASE_SNAPSHOT_ENGINE_VERSION. Missing metadata is
+# a WARN (transition) so existing payloads keep passing dry-run.
+resolve_snapshot_engine_version() {
+  local file candidate value="" source=""
+  local -a candidates=()
+
+  SNAPSHOT_ENGINE_VERSION=""
+  SNAPSHOT_ENGINE_VERSION_SOURCE=""
+  SNAPSHOT_ENGINE_VERSION_STATUS="missing"
+  if [[ -n "${RELEASE_SNAPSHOT_ENGINE_VERSION:-}" ]]; then
+    value="$RELEASE_SNAPSHOT_ENGINE_VERSION"
+    source="env"
+  else
+    candidates+=("${PAYLOAD_PATCH_FILE:-$PAYLOAD_DIR/route-a-poc.patch}" "$PAYLOAD_DIR/route-a/route-a-poc.patch")
+    while IFS= read -r candidate; do
+      [[ -n "$candidate" ]] || continue
+      candidates+=("$candidate")
+    done < <(find "$PAYLOAD_DIR/route-a/patches" -maxdepth 1 -type f -name '*.patch' -print 2>/dev/null | LC_ALL=C sort)
+    for file in "${candidates[@]}"; do
+      [[ -f "$file" ]] || continue
+      value="$(grep -oE 'snapshot_engine_version[[:space:]]*=[[:space:]]*"[^"]+"' -- "$file" 2>/dev/null | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+      if [[ -n "$value" ]]; then
+        source="${file#"$PAYLOAD_DIR"/}"
+        [[ "$source" != "$file" ]] || source="$file"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$value" ]]; then
+    add_warn snapshot_engine_version "" "snapshot_engine_version not found in payload patch/metadata (transition: set RELEASE_SNAPSHOT_ENGINE_VERSION to record/validate the saved-state layout constant)"
+    return 0
+  fi
+  if [[ ! "$value" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    SNAPSHOT_ENGINE_VERSION_STATUS="invalid"
+    add_fail snapshot_engine_version "" "invalid snapshot_engine_version value: '$value'"
+    return 0
+  fi
+  if [[ -n "${RELEASE_SNAPSHOT_ENGINE_VERSION_EXPECTED:-}" && "$value" != "$RELEASE_SNAPSHOT_ENGINE_VERSION_EXPECTED" ]]; then
+    SNAPSHOT_ENGINE_VERSION="$value"
+    SNAPSHOT_ENGINE_VERSION_SOURCE="$source"
+    SNAPSHOT_ENGINE_VERSION_STATUS="mismatch"
+    add_fail snapshot_engine_version "" "snapshot_engine_version=$value differs from expected $RELEASE_SNAPSHOT_ENGINE_VERSION_EXPECTED"
+    return 0
+  fi
+  SNAPSHOT_ENGINE_VERSION="$value"
+  SNAPSHOT_ENGINE_VERSION_SOURCE="$source"
+  SNAPSHOT_ENGINE_VERSION_STATUS="ok"
+  add_pass snapshot_engine_version "" "snapshot_engine_version=$value (source=$source; saved-state layout constant recorded in manifest.json; TAG still isolates weights/kit/config)"
 }
 
 # Atomically install a file via a temporary file in the destination directory.
@@ -1850,6 +1984,8 @@ backup_rank0() {
   done < <(find "$ETC_SYSTEMD_DIR" -maxdepth 1 -type f \( \
       -name 'dsv41-route-a*' -o -name 'dsv41-cost-sampler.*' \
       -o -name 'dsv41-prompt-cache-history.*' -o -name 'dsv41-storage-inventory.*' \
+      -o -name 'dsv41-api-whitelist.*' -o -name 'dsv41-host-whitelist.*' \
+      -o -name 'dsv41-ops-failure.*' -o -name 'dsv41-ops-health.*' \
     \) -print 2>/dev/null | LC_ALL=C sort)
   while IFS= read -r dir_name; do
     [[ -n "$dir_name" ]] || continue
@@ -1936,6 +2072,13 @@ backup_all() {
 install_route_a_files() {
   local route_a="$PAYLOAD_DIR/route-a"
   local item source file rel mode unit_file unit_name units_installed=0
+  local new_list="" destination
+
+  if [[ -n "${RELEASE_DIR:-}" ]]; then
+    mkdir -p "$RELEASE_DIR" || return 1
+    new_list="$RELEASE_DIR/installed-new-files.txt"
+    : > "$new_list" || return 1
+  fi
 
   for item in "${ROUTE_A_ITEMS[@]}"; do
     source="$route_a/$item"
@@ -1946,15 +2089,24 @@ install_route_a_files() {
         case "$rel" in
           .*|*/.git/*|*/.mimosa/*) continue ;;
         esac
+        is_non_release_artifact "$rel" && continue
+        destination="$BASE_DIR/$item/$rel"
+        if [[ -n "$new_list" && ! -e "$destination" && ! -L "$destination" ]]; then
+          printf 'file:%s/%s\n' "$item" "$rel" >> "$new_list" || return 1
+        fi
         mode="$(file_mode_for "$file")"
-        if ! atomic_install_file "$file" "$BASE_DIR/$item/$rel" "$mode"; then
+        if ! atomic_install_file "$file" "$destination" "$mode"; then
           say "install failed: $item/$rel"
           return 1
         fi
       done < <(find "$source" -type f -print | LC_ALL=C sort)
     elif [[ -f "$source" ]]; then
+      destination="$BASE_DIR/$item"
+      if [[ -n "$new_list" && ! -e "$destination" && ! -L "$destination" ]]; then
+        printf 'file:%s\n' "$item" >> "$new_list" || return 1
+      fi
       mode="$(file_mode_for "$source")"
-      if ! atomic_install_file "$source" "$BASE_DIR/$item" "$mode"; then
+      if ! atomic_install_file "$source" "$destination" "$mode"; then
         say "install failed: $item"
         return 1
       fi
@@ -1968,7 +2120,11 @@ install_route_a_files() {
   while IFS= read -r unit_file; do
     [[ -n "$unit_file" ]] || continue
     unit_name="$(basename -- "$unit_file")"
-    if ! atomic_install_file "$unit_file" "$ETC_SYSTEMD_DIR/$unit_name" 0644; then
+    destination="$ETC_SYSTEMD_DIR/$unit_name"
+    if [[ -n "$new_list" && ! -e "$destination" && ! -L "$destination" ]]; then
+      printf 'unit:%s\n' "$unit_name" >> "$new_list" || return 1
+    fi
+    if ! atomic_install_file "$unit_file" "$destination" 0644; then
       say "unit install failed: $unit_name"
       return 1
     fi
@@ -1998,6 +2154,7 @@ verify_installed_route_a() {
         [[ -n "$file" ]] || continue
         rel="${file#"$source"/}"
         case "$rel" in .*|*/.git/*|*/.mimosa/*) continue ;; esac
+        is_non_release_artifact "$rel" && continue
         destination="$BASE_DIR/$item/$rel"
         [[ -f "$destination" ]] || { bad+=("missing $item/$rel"); continue; }
         expected="$(sha256sum -- "$file" | awk '{print $1}')"
@@ -2373,6 +2530,34 @@ restore_rank0_files() {
       atomic_install_file "$unit_file" "$ETC_SYSTEMD_DIR/$rel" 0644 || return 1
     done < <(find "$BACKUP_DIR/units" -type f -print | LC_ALL=C sort)
   fi
+  local new_list="${RELEASE_DIR:+$RELEASE_DIR/installed-new-files.txt}"
+  if [[ -n "$new_list" && -f "$new_list" ]]; then
+    local entry kind rel destination
+    while IFS= read -r entry; do
+      [[ -n "$entry" ]] || continue
+      kind="${entry%%:*}"
+      rel="${entry#*:}"
+      case "$kind" in
+        file)
+          destination="$BASE_DIR/$rel"
+          # Only move files this release added (absent from old backup, regular file now).
+          if [[ ! -e "$BACKUP_DIR/files/$rel" && ! -L "$BACKUP_DIR/files/$rel" && -f "$destination" && ! -L "$destination" ]]; then
+            mkdir -p "$BACKUP_DIR/failed-new/$(dirname -- "$rel")" || return 1
+            mv -- "$destination" "$BACKUP_DIR/failed-new/$rel" || return 1
+            say "ROLLBACK: moved newly installed file aside: $rel -> $BACKUP_DIR/failed-new/$rel"
+          fi
+          ;;
+        unit)
+          destination="$ETC_SYSTEMD_DIR/$rel"
+          if [[ ! -e "$BACKUP_DIR/units/$rel" && ! -L "$BACKUP_DIR/units/$rel" && -f "$destination" && ! -L "$destination" ]]; then
+            mkdir -p "$BACKUP_DIR/failed-new/units" || return 1
+            mv -- "$destination" "$BACKUP_DIR/failed-new/units/$rel" || return 1
+            say "ROLLBACK: moved newly installed unit aside: $rel -> $BACKUP_DIR/failed-new/units/$rel"
+          fi
+          ;;
+      esac
+    done < "$new_list"
+  fi
   local main_manifest="$BASE_DIR/state/deploy-manifest.sha256"
   local failed_manifest="$BASE_DIR/state/deploy-manifest.failed.$RELEASE_TS"
   if [[ -f "$BACKUP_DIR/previous-deploy-manifest.sha256" ]]; then
@@ -2494,33 +2679,67 @@ rollback_after_failure() {
   return 1
 }
 
-# Build state/deploy-manifest.sha256 from installed files, engine and units.
+# Move installed files that are not part of the payload allowlist (external
+# scripts such as refusal probes, stale bytecode, *.bak.*) into backup/pruned.
+# Moves only (never deletes); restorable from backup/pruned or backup/files.
+prune_non_payload_files() {
+  local route_a="$PAYLOAD_DIR/route-a"
+  local item source file rel dest path
+  local -A allowed=()
+
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    case "$path" in
+      "$BASE_DIR"/*) allowed["${path#"$BASE_DIR"/}"]=1 ;;
+    esac
+  done < <(payload_route_a_paths)
+  mkdir -p "$BACKUP_DIR/pruned" || return 1
+  for item in "${ROUTE_A_ITEMS[@]}"; do
+    if [[ -d "$BASE_DIR/$item" ]]; then
+      while IFS= read -r file; do
+        [[ -n "$file" ]] || continue
+        rel="${file#"$BASE_DIR"/}"
+        if [[ -z "${allowed[$rel]+x}" ]]; then
+          dest="$BACKUP_DIR/pruned/$rel"
+          mkdir -p "$(dirname -- "$dest")" || return 1
+          mv -- "$file" "$dest" || return 1
+          say "prune: moved non-payload file $rel -> $dest"
+        fi
+      done < <(find "$BASE_DIR/$item" -type f -print | LC_ALL=C sort)
+    elif [[ -f "$BASE_DIR/$item" ]]; then
+      rel="$item"
+      if [[ -z "${allowed[$rel]+x}" ]]; then
+        dest="$BACKUP_DIR/pruned/$rel"
+        mkdir -p "$(dirname -- "$dest")" || return 1
+        mv -- "$BASE_DIR/$item" "$dest" || return 1
+        say "prune: moved non-payload file $rel -> $dest"
+      fi
+    fi
+  done
+  return 0
+}
+
+# Build state/deploy-manifest.sha256 from the payload allowlist (route-a files
+# excluding non-release artifacts, engine files, installed systemd units).
+# External files under BASE are never absorbed into the manifest.
 build_deploy_manifest() {
   local manifest="$BASE_DIR/state/deploy-manifest.sha256"
-  local temp item file rel hash path
+  local temp hash path
   local -a paths=()
   local -A seen=()
 
   DEPLOY_MANIFEST_PATH="$manifest"
-  for item in "${ROUTE_A_ITEMS[@]}"; do
-    if [[ -d "$BASE_DIR/$item" ]]; then
-      while IFS= read -r file; do
-        [[ -n "$file" ]] && paths+=("$file")
-      done < <(find "$BASE_DIR/$item" -type f -print | LC_ALL=C sort)
-    elif [[ -f "$BASE_DIR/$item" ]]; then
-      paths+=("$BASE_DIR/$item")
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    if [[ ! -f "$path" ]]; then
+      if (( ENGINE_ONLY == 1 )); then
+        continue
+      fi
+      say "manifest: managed payload path missing after install: $path"
+      return 1
     fi
-  done
-  if [[ -d "$BASE_DIR/engine" ]]; then
-    while IFS= read -r file; do
-      [[ -n "$file" ]] && paths+=("$file")
-    done < <(find "$BASE_DIR/engine" -type f -print | LC_ALL=C sort)
-  fi
-  while IFS= read -r file; do
-    [[ -n "$file" ]] || continue
-    rel="$(basename -- "$file")"
-    [[ -f "$ETC_SYSTEMD_DIR/$rel" ]] && paths+=("$ETC_SYSTEMD_DIR/$rel")
-  done < <(find "$PAYLOAD_DIR/route-a/systemd" -maxdepth 1 -type f \( -name '*.service' -o -name '*.timer' \) -print | LC_ALL=C sort)
+    paths+=("$path")
+  done < <(payload_managed_paths)
 
   mkdir -p "$BASE_DIR/state" || return 1
   temp="$(mktemp "${BASE_DIR}/state/.deploy-manifest.XXXXXX")" || return 1
@@ -2567,19 +2786,13 @@ write_release_manifest_json() {
   fi
 
   mkdir -p "$RELEASE_DIR" || return 1
-  for item in "${ROUTE_A_ITEMS[@]}"; do
-    if [[ -d "$BASE_DIR/$item" ]]; then
-      while IFS= read -r file; do
-        [[ -n "$file" ]] || continue
-        rel="${file#"$BASE_DIR"/}"
-        hash="$(sha256sum -- "$file" 2>/dev/null | awk '{print $1}')" || return 1
-        file_entries+=("$(printf '%s:%s' "$(json_escape "$rel")" "$(json_escape "$hash")")")
-      done < <(find "$BASE_DIR/$item" -type f -print | LC_ALL=C sort)
-    elif [[ -f "$BASE_DIR/$item" ]]; then
-      hash="$(sha256sum -- "$BASE_DIR/$item" 2>/dev/null | awk '{print $1}')" || return 1
-      file_entries+=("$(printf '%s:%s' "$(json_escape "$item")" "$(json_escape "$hash")")")
-    fi
-  done
+  while IFS= read -r file; do
+    [[ -n "$file" ]] || continue
+    [[ -f "$file" ]] || continue
+    rel="${file#"$BASE_DIR"/}"
+    hash="$(sha256sum -- "$file" 2>/dev/null | awk '{print $1}')" || return 1
+    file_entries+=("$(printf '%s:%s' "$(json_escape "$rel")" "$(json_escape "$hash")")")
+  done < <(payload_route_a_paths)
   while IFS= read -r unit_file; do
     [[ -n "$unit_file" ]] || continue
     unit_name="$(basename -- "$unit_file")"
@@ -2613,6 +2826,9 @@ write_release_manifest_json() {
     printf '  "engine_file_count": %s,\n' "${PAYLOAD_ENGINE_FILE_COUNT:-0}"
     printf '  "route_a_poc_patch": {"status": %s, "path": %s, "sha256": %s},\n' \
       "$(json_escape "$patch_status")" "$(json_escape "${patch_file#"$PAYLOAD_DIR"/}")" "$(json_escape "$patch_sha")"
+    printf '  "snapshot_engine_version": {"value": %s, "source": %s, "status": %s},\n' \
+      "$(json_escape "$SNAPSHOT_ENGINE_VERSION")" "$(json_escape "$SNAPSHOT_ENGINE_VERSION_SOURCE")" \
+      "$(json_escape "$SNAPSHOT_ENGINE_VERSION_STATUS")"
     printf '  "local_settings": {"PROMPT_DISK_GIB": %s, "PROMPT_DISK_TAG": %s, "TF_DS_WINDOW": %s, "TF_DS_STREAMS": %s, "PROMPT_CACHE_GIB": %s, "THINKING_BUDGET": %s},\n' \
       "$(json_escape "${CFG[PROMPT_DISK_GIB]:-}")" "$(json_escape "${CFG[PROMPT_DISK_TAG]:-}")" \
       "$(json_escape "${CFG[POOL]:-}")" "$(json_escape "${CFG[PARALLEL]:-}")" \
@@ -2669,7 +2885,7 @@ enable_rank0_timers() {
   local -a failed=()
   local -a enabled=()
 
-  for timer in "${REQUIRED_TIMERS[@]}"; do
+  for timer in "${REQUIRED_TIMERS[@]}" "${AUX_TIMERS[@]}"; do
     if [[ ! -f "$ETC_SYSTEMD_DIR/$timer" ]]; then
       failed+=("$timer(missing unit)")
       continue
@@ -2686,6 +2902,33 @@ enable_rank0_timers() {
     return 1
   fi
   add_pass timers_enable rank0 "enabled and started: ${enabled[*]}"
+  return 0
+}
+
+
+# Enable/start the route-a firewall whitelist units (DSV41_API tcp/8888 and
+# DSV41_HOST tcp/22,5900,8090,9101). Called after the stack is healthy.
+enable_whitelist_units() {
+  local unit
+  local -a failed=()
+  local -a enabled=()
+
+  for unit in "${WHITELIST_UNITS[@]}"; do
+    if [[ ! -f "$ETC_SYSTEMD_DIR/$unit" ]]; then
+      failed+=("$unit(missing unit)")
+      continue
+    fi
+    if "$SYSTEMCTL_BIN" enable "$unit" >/dev/null 2>&1 && "$SYSTEMCTL_BIN" restart "$unit" >/dev/null 2>&1; then
+      enabled+=("$unit")
+    else
+      failed+=("$unit")
+    fi
+  done
+  if (( ${#failed[@]} > 0 )); then
+    add_fail whitelist_enable rank0 "failed to enable/start: ${failed[*]}"
+    return 1
+  fi
+  add_pass whitelist_enable rank0 "enabled and started: ${enabled[*]}"
   return 0
 }
 
@@ -2877,6 +3120,10 @@ apply_release() {
     finish_fail "backup failed; service untouched and no files replaced"
   fi
   MODIFIED=1
+  if ! prune_non_payload_files; then
+    rollback_after_failure "prune of non-payload files failed"
+    finish_fail "prune of non-payload files failed"
+  fi
   if ! install_route_a_files; then
     rollback_after_failure "route-a file/unit install failed"
     finish_fail "route-a file/unit install failed"
@@ -2928,6 +3175,7 @@ apply_release() {
   local post_ok=1
   ensure_boot_activation || post_ok=0
   enable_rank0_timers || post_ok=0
+  enable_whitelist_units || post_ok=0
   install_rank3_probe || post_ok=0
   write_release_manifest_json "$mode_label" || post_ok=0
   if (( post_ok == 1 )); then
@@ -3140,7 +3388,7 @@ run_self_test() {
     "$PAYLOAD/engine/bin/extra-tool" 2>/dev/null || true
   printf '{"ok": true, "timestamp": "%s", "tests": 6, "status": "pass", "suites": {"snapshot_disk": {"passed": 1, "total": 1, "rc": 0}, "snapshot_store": {"passed": 1, "total": 1, "rc": 0}, "prompt_cache": {"passed": 1, "total": 1, "rc": 0}, "lanes_tests": {"passed": 1, "total": 1, "rc": 0}, "native_tests": {"passed": 1, "total": 1, "rc": 0}, "docs_check": {"passed": 1, "total": 1, "rc": 0}, "build_test": {"passed": 1, "total": 2, "failed": 1, "rc": 1, "baseline_failure": "direct_io.test.direct"}}}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$PAYLOAD/gate-logs/gate-summary.json"
   printf '1/1 probe fixture...OK\nAll 1 tests passed.\nRC=0\nPROBE_RC=0\n' > "$PAYLOAD/gate-logs/realprobe-last.log"
-  printf 'diff --git a/fixture b/fixture\n' > "$PAYLOAD/route-a-poc.patch"
+  printf 'diff --git a/fixture b/fixture\n+    const snapshot_engine_version = "route-a-poc-v2";\n' > "$PAYLOAD/route-a-poc.patch"
   {
     printf '=== snapshot_disk ===\nAll 1 tests passed.\nRC=0\n'
     printf '=== snapshot_store ===\nAll 1 tests passed.\nRC=0\n'
@@ -3201,7 +3449,10 @@ run_self_test() {
   done
   cp -- "$PAYLOAD/route-a/systemd/dsv41-route-a.service" "$NODE0/etc/systemd/system/dsv41-route-a.service"
   printf '[Unit]\nDescription=old uncensored\n' > "$NODE0/root/dsv41-1214/systemd/dsv41-flash-uncensored.service"
+  mkdir -p "$NODE0/root/dsv41-1214/ops"
   printf '[Unit]\nDescription=old whitelist\n' > "$NODE0/root/dsv41-1214/systemd/dsv41-api-whitelist.service"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$NODE0/root/dsv41-1214/ops/dsv41-api-whitelist.sh"
+  chmod +x "$NODE0/root/dsv41-1214/ops/dsv41-api-whitelist.sh"
   cp -- "$NODE0/root/dsv41-1214/systemd/dsv41-flash-uncensored.service" \
     "$NODE0/etc/systemd/system/dsv41-flash-uncensored.service"
   printf '%s\n' "$FIXTURE_KEY" > "$NODE0/run/dsv41-flash/api-key"
@@ -3522,6 +3773,14 @@ MOCK_STAT
   st_eq "baseline-dry-run" "$before" "$after" "zero writes (tree snapshot unchanged)"
   st_not_contains "baseline-dry-run" "$CHILD_OUT" "$FIXTURE_KEY"
 
+  # --- Case 1b: payload archive/ is a required structure item ---
+  mv -- "$PAYLOAD/route-a/archive" "$FIX_ROOT/archive.keep"
+  run_release_child --dry-run
+  st_eq "archive-required" "$CHILD_RC" "2" "exit 2 when archive/ is missing"
+  st_contains "archive-required" "$CHILD_OUT" "PREFLIGHT FAIL"
+  st_contains "archive-required" "$CHILD_OUT" "archive/"
+  mv -- "$FIX_ROOT/archive.keep" "$PAYLOAD/route-a/archive"
+
   # --- Case 2: symlink engram (rank1) -> FAIL ---
   target="$NODE1/root/.cache/dsv41-tensorfold/engram-1214nvfp/model-00047-of-00048.safetensors"
   MOCK_SYMLINK_PATH="$target" run_release_child --dry-run
@@ -3595,6 +3854,7 @@ MOCK_STAT
   # Persistent normal startup lines include the real `fatal 0` prompt-disk counts line,
   # `non-fatal`/`not fatal` warnings: readiness must NOT treat them as fatal log lines.
   printf 'info: fixture startup normal\ninfo: dsv41 prompt disk counts (startup sync): saves submitted 0 ok 0 failed 0 canceled 0; loads ok 0 failed 0 retried 0 slot timeouts 0 hash mismatches 0; aborts sent 0 acked 0; deletes sent 0 failed 0; forgets sent 0 retried 0 unresolved 0 replayed 0; forget queue overflow 0; forget local overflow 0; pending forgets 0; delete queue overflow 0; delete backlog 0; stale acks 0; expected overflow 0; partial send failures 0; fatal 0\nwarning: dsv41 prompt disk: save acks passed their hard deadline; finalizing the state (backpressure deferred, not fatal)\nwarning: dsv41 prompt disk: retained ack set passed its hard deadline; marking it final (non-fatal)\n' > "$NODE0/mock/container.log"
+  printf '# external refusal probe fixture (must not enter manifest)\n' > "$NODE0/root/route-a-1214/tools/refusal_probe_fixture.py"
   run_release_child --apply --yes
   st_eq "fixture-apply" "$CHILD_RC" "0" "exit 0"
   st_contains "fixture-apply" "$CHILD_OUT" "RELEASE RESULT PASS"
@@ -3616,6 +3876,18 @@ MOCK_STAT
     st_pass "fixture-apply" "deploy-manifest covers scripts/local.sh"
   else
     st_fail "fixture-apply" "deploy-manifest does not cover scripts/local.sh"
+  fi
+  if grep -qE '__pycache__|\.pyc$|\.bak\.|refusal_probe' "$NODE0/root/route-a-1214/state/deploy-manifest.sha256" 2>/dev/null; then
+    st_fail "fixture-apply" "deploy-manifest contains non-release/external artifacts"
+  else
+    st_pass "fixture-apply" "deploy-manifest excludes __pycache__/*.pyc, *.bak.* and external refusal probes"
+  fi
+  st_file "fixture-apply" "$release_dir/backup/pruned/tools/refusal_probe_fixture.py"
+  if "$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert d["snapshot_engine_version"]["value"]=="route-a-poc-v2" and d["snapshot_engine_version"]["status"]=="ok"' \
+      "$release_dir/manifest.json" >/dev/null 2>&1; then
+    st_pass "fixture-apply" "manifest.json records validated snapshot_engine_version"
+  else
+    st_fail "fixture-apply" "manifest.json missing snapshot_engine_version"
   fi
   local log_file
   log_file="$(find "$NODE0/root/route-a-1214/logs" -maxdepth 1 -name 'release-*.log' | LC_ALL=C sort | tail -n 1)"
@@ -3646,6 +3918,9 @@ MOCK_STAT
     st_file "fixture-apply" "$NODE0/mock/enabled_$timer"
   done
   st_file "fixture-apply" "$NODE0/etc/systemd/system/dsv41-route-a-drift.timer"
+  st_file "fixture-apply" "$NODE0/mock/enabled_dsv41-ops-health.timer"
+  st_file "fixture-apply" "$NODE0/mock/enabled_dsv41-api-whitelist.service"
+  st_file "fixture-apply" "$NODE0/mock/enabled_dsv41-host-whitelist.service"
   st_file "fixture-apply" "$NODE3/root/route-a-1214/scripts/external-probe.sh"
   st_file "fixture-apply" "$NODE3/etc/systemd/system/dsv41-route-a-probe.timer"
   st_file "fixture-apply" "$NODE3/mock/enabled_dsv41-route-a-probe.timer"
@@ -3653,34 +3928,80 @@ MOCK_STAT
 
   # --- Case 9: drift-check PASS, tamper -> FAIL, restore -> PASS ---
   local drift_out drift_rc
-  if drift_out="$(DRIFT_BASE_DIR="$NODE0/root/route-a-1214" DRIFT_MANIFEST="$NODE0/root/route-a-1214/state/deploy-manifest.sha256" \
+  if drift_out="$(DRIFT_WHITELIST_REQUIRED=0 DRIFT_BASE_DIR="$NODE0/root/route-a-1214" DRIFT_MANIFEST="$NODE0/root/route-a-1214/state/deploy-manifest.sha256" \
       bash "$PAYLOAD/route-a/scripts/drift-check.sh" 2>&1)"; then drift_rc=0; else drift_rc=$?; fi
   st_eq "drift-check" "$drift_rc" "0" "baseline drift exit 0"
   st_contains "drift-check" "$drift_out" "DRIFT PASS"
 
   printf '\n# tampered\n' >> "$NODE0/root/route-a-1214/scripts/config.sh"
-  if drift_out="$(DRIFT_BASE_DIR="$NODE0/root/route-a-1214" DRIFT_MANIFEST="$NODE0/root/route-a-1214/state/deploy-manifest.sha256" \
+  if drift_out="$(DRIFT_WHITELIST_REQUIRED=0 DRIFT_BASE_DIR="$NODE0/root/route-a-1214" DRIFT_MANIFEST="$NODE0/root/route-a-1214/state/deploy-manifest.sha256" \
       bash "$PAYLOAD/route-a/scripts/drift-check.sh" 2>&1)"; then drift_rc=0; else drift_rc=$?; fi
   st_eq "drift-check" "$drift_rc" "2" "tampered drift exit 2"
   st_contains "drift-check" "$drift_out" "DRIFT FAIL"
   st_contains "drift-check" "$drift_out" "sha256 mismatch"
   cp -- "$PAYLOAD/route-a/scripts/config.sh" "$NODE0/root/route-a-1214/scripts/config.sh"
-  if drift_out="$(DRIFT_BASE_DIR="$NODE0/root/route-a-1214" DRIFT_MANIFEST="$NODE0/root/route-a-1214/state/deploy-manifest.sha256" \
+  if drift_out="$(DRIFT_WHITELIST_REQUIRED=0 DRIFT_BASE_DIR="$NODE0/root/route-a-1214" DRIFT_MANIFEST="$NODE0/root/route-a-1214/state/deploy-manifest.sha256" \
       bash "$PAYLOAD/route-a/scripts/drift-check.sh" 2>&1)"; then drift_rc=0; else drift_rc=$?; fi
   st_eq "drift-check" "$drift_rc" "0" "restored drift exit 0"
   st_contains "drift-check" "$drift_out" "DRIFT PASS"
   printf '#!/bin/sh\n# fixture untracked file\n' > "$NODE0/root/route-a-1214/scripts/untracked-extra.sh"
-  if drift_out="$(DRIFT_BASE_DIR="$NODE0/root/route-a-1214" DRIFT_MANIFEST="$NODE0/root/route-a-1214/state/deploy-manifest.sha256" \
+  if drift_out="$(DRIFT_WHITELIST_REQUIRED=0 DRIFT_BASE_DIR="$NODE0/root/route-a-1214" DRIFT_MANIFEST="$NODE0/root/route-a-1214/state/deploy-manifest.sha256" \
       bash "$PAYLOAD/route-a/scripts/drift-check.sh" 2>&1)"; then drift_rc=0; else drift_rc=$?; fi
   st_eq "drift-check" "$drift_rc" "1" "untracked file drift exit 1"
   st_contains "drift-check" "$drift_out" "DRIFT WARN"
   st_contains "drift-check" "$drift_out" "untracked file"
   rm -f -- "$NODE0/root/route-a-1214/scripts/untracked-extra.sh"
 
+  # --- Case 9b: drift-check whitelist runtime (mock iptables): PASS / flushed -> FAIL ---
+  cat > "$MOCK_BIN/drift-iptables" <<'MOCK_DRIFT_IPT'
+#!/usr/bin/bash
+if [[ "${MOCK_DRIFT_IPT_FLUSHED:-0}" == "1" ]]; then
+  case "$*" in
+    -C\ INPUT\ *) exit 1 ;;
+    -S\ DSV41_API|-S\ DSV41_HOST) exit 0 ;;
+  esac
+fi
+case "$*" in
+  -C\ INPUT\ *) exit 0 ;;
+  -S\ DSV41_API)
+    printf '%s\n' '-A DSV41_API -i lo -j ACCEPT' '-A DSV41_API -s 10.0.0.0/8 -j ACCEPT' \
+      '-A DSV41_API -s 192.168.0.0/16 -j ACCEPT' '-A DSV41_API -j DROP'; exit 0 ;;
+  -S\ DSV41_HOST)
+    printf '%s\n' '-A DSV41_HOST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT' \
+      '-A DSV41_HOST -i lo -j ACCEPT' '-A DSV41_HOST -s 10.0.0.0/8 -j ACCEPT' \
+      '-A DSV41_HOST -s 192.168.0.0/16 -j ACCEPT' '-A DSV41_HOST -j DROP'; exit 0 ;;
+esac
+exit 0
+MOCK_DRIFT_IPT
+  chmod +x "$MOCK_BIN/drift-iptables"
+  if drift_out="$(DRIFT_WHITELIST_REQUIRED=1 DRIFT_IPTABLES_BIN="$MOCK_BIN/drift-iptables" \
+      DRIFT_BASE_DIR="$NODE0/root/route-a-1214" DRIFT_MANIFEST="$NODE0/root/route-a-1214/state/deploy-manifest.sha256" \
+      bash "$PAYLOAD/route-a/scripts/drift-check.sh" 2>&1)"; then drift_rc=0; else drift_rc=$?; fi
+  st_eq "drift-check-whitelist" "$drift_rc" "0" "whitelist runtime present -> drift PASS"
+  if drift_out="$(MOCK_DRIFT_IPT_FLUSHED=1 DRIFT_WHITELIST_REQUIRED=1 DRIFT_IPTABLES_BIN="$MOCK_BIN/drift-iptables" \
+      DRIFT_BASE_DIR="$NODE0/root/route-a-1214" DRIFT_MANIFEST="$NODE0/root/route-a-1214/state/deploy-manifest.sha256" \
+      bash "$PAYLOAD/route-a/scripts/drift-check.sh" 2>&1)"; then drift_rc=0; else drift_rc=$?; fi
+  st_eq "drift-check-whitelist" "$drift_rc" "2" "flushed whitelist -> drift FAIL"
+  st_contains "drift-check-whitelist" "$drift_out" "whitelist chain DSV41_API missing"
+  st_contains "drift-check-whitelist" "$drift_out" "whitelist chain DSV41_HOST missing"
+
   # --- Case 10: --engine-only dry-run passes engine checks without node hash equality ---
   run_release_child --dry-run --engine-only
   st_eq "engine-only-dry-run" "$CHILD_RC" "0" "exit 0"
   st_contains "engine-only-dry-run" "$CHILD_OUT" "PREFLIGHT PASS"
+
+  # --- Case 10b: --engine-only apply rebuilds the FULL manifest (behavior lock) ---
+  run_release_child --apply --yes --engine-only
+  st_eq "engine-only-apply" "$CHILD_RC" "0" "exit 0"
+  st_contains "engine-only-apply" "$CHILD_OUT" "RELEASE RESULT PASS"
+  local eng_release_dir
+  eng_release_dir="$(find "$NODE0/root/route-a-1214/state/releases" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort | tail -n 1)"
+  if "$PYTHON_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert d["mode"]=="engine-only"; files=d["files_sha256"]; assert any(k.endswith("scripts/local.sh") for k in files) and any(k.endswith("README.md") for k in files), sorted(files)[:5]' \
+      "$eng_release_dir/manifest.json" >/dev/null 2>&1; then
+    st_pass "engine-only-apply" "engine-only rebuilds full manifest (route-a files + engine + units), not engine-only hashes"
+  else
+    st_fail "engine-only-apply" "engine-only manifest is not a full rebuild"
+  fi
 
   # --- Case 11: gate-summary cross-check parser errors (gate_parse_summary direct) ---
   local gate_case_root="$FIX_ROOT/gate-cases" gate_case_dir gate_now parser_out
@@ -3775,6 +4096,11 @@ MOCK_STAT
   st_not_contains "engram-header-mismatch" "$CHILD_OUT" "[FAIL] rank1 engram:"
 
   # --- Case 15: fatal log line during readiness -> apply triggers rollback path ---
+  # New payload file + unit must be moved aside to backup/failed-new on rollback.
+  printf '#!/bin/sh\necho brand-new-fixture\n' > "$PAYLOAD/route-a/scripts/brand-new-fixture.sh"
+  chmod 0755 "$PAYLOAD/route-a/scripts/brand-new-fixture.sh"
+  printf '[Unit]\nDescription=fixture new unit\n\n[Service]\nType=oneshot\nExecStart=/bin/true\n' \
+    > "$PAYLOAD/route-a/systemd/dsv41-new-fixture.service"
   printf 'info: fixture normal log line\ninfo: dsv41 prompt disk counts (startup sync): fatal 0\nwarning: dsv41 prompt disk: not fatal\n' > "$NODE0/mock/container.log"
   printf 'fatal: fixture synthetic fatal log line\n' > "$NODE0/mock/container.fatal_once"
   run_release_child --apply --yes
@@ -3798,6 +4124,19 @@ MOCK_STAT
     st_pass "fatal-log-rollback" "rank1 engine.failed snapshot kept by rollback"
   else
     st_fail "fatal-log-rollback" "rollback did not move rank1 engine aside"
+  fi
+  local failed_new_dir
+  failed_new_dir="$(find "$NODE0/root/route-a-1214/state/releases" -mindepth 3 -maxdepth 3 -type d -path '*/backup/failed-new' | LC_ALL=C sort | tail -n 1 || true)"
+  if [[ -n "$failed_new_dir" ]]; then
+    st_file "fatal-log-rollback" "$failed_new_dir/scripts/brand-new-fixture.sh"
+    st_file "fatal-log-rollback" "$failed_new_dir/units/dsv41-new-fixture.service"
+    if [[ ! -e "$NODE0/root/route-a-1214/scripts/brand-new-fixture.sh" && ! -e "$NODE0/etc/systemd/system/dsv41-new-fixture.service" ]]; then
+      st_pass "fatal-log-rollback" "newly added files/units moved out of BASE and /etc to failed-new"
+    else
+      st_fail "fatal-log-rollback" "newly added file/unit still present after rollback"
+    fi
+  else
+    st_fail "fatal-log-rollback" "backup/failed-new missing after rollback"
   fi
 
   # --- Case 16: real engine fatal channel error line (no colon) -> readiness FAIL ---

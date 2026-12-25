@@ -38,7 +38,7 @@
 python3 /root/route-a-1214/tools/unit_cost_report.py --self-test
 ```
 
-参数：`--dir`（默认 `state/cost-telemetry`）、`--file`、`--since`/`--until`/`--days`（默认 7；**显式提供 `--since`/`--until` 时跳过 `--days` 的 mtime 文件预筛，仅按时间窗口过滤**）、`--nodes 4`、`--lanes 16`、`--format md|csv|json`、`--output`、`--csv-output`、`--price-cny-per-kwh`、`--hardware-amort-cny-per-day`、`--bench-fast-tps 3257`、`--bench-slow-tps 1629`、`--bench-decode-tps 149.1`、`--hit-warn-pct 85`、`--mom-warn-pct 20`、`--idle-warn-pct 80`、`--stale-minutes 10`、`--check`。
+参数：`--dir`（默认 `state/cost-telemetry`）、`--file`、`--since`/`--until`/`--days`（默认 7；**显式提供 `--since`/`--until` 时跳过 `--days` 的 mtime 文件预筛，仅按时间窗口过滤**）、`--nodes 4`、`--lanes 16`、`--format md|csv|json`、`--output`、`--csv-output`、`--price-cny-per-kwh`、`--hardware-amort-cny-per-day`、`--bench-fast-tps 3257`、`--bench-slow-tps 1629`、`--bench-decode-tps 149.1`、`--hit-warn-pct 85`、`--mom-warn-pct 20`、`--idle-warn-pct 80`、`--stale-minutes 10`、`--max-gap-seconds 120`、`--gap-check-hours 24`、`--check`。
 
 输出内容：
 
@@ -48,7 +48,11 @@ python3 /root/route-a-1214/tools/unit_cost_report.py --self-test
 - 平均/峰值并发 vs 16 lanes（平均 lanes 占用率字段为 `avg_lane_occupancy_pct`，按延迟推算在途并发 ÷ lanes）、按小时突发画像（小时桶统一按 UTC 展示，与报告窗口 UTC 口径一致）；
 - 缓存节省等效 GPU 小时；
 - 可选货币化：仅当提供 `PRICE_CNY_PER_KWH` / `HARDWARE_AMORT_CNY_PER_DAY`（或同名参数）时输出；否则只输出物理量，不编造货币值；
-- 阈值告警：命中率 <85%、成本/1M 环比 >20%、空闲占比 >80%、最新样本超过 10 分钟（check 模式）。
+- 阈值告警：命中率 <85%、成本/1M 环比 >20%、空闲占比 >80%、最新样本超过 10 分钟（check 模式）、**遥测缺口** `telemetry_gap`（相邻样本间隔 > `--max-gap-seconds`，默认 120s）。
+- **口径修复（第二轮复审 cost-ops-1/2/3）**：
+  - `counter_delta` 在计数器回退时把重启后首个累计值计入窗口总量（`total += value`），多指标同步回退按事件并集计 1 次 reset（不再对 `req.done`/`sec.lat_n` 等重复求和）；summary 保留 `counter_reset` 告警与真实 reset 次数。
+  - 遥测缺口区间（`dt > --max-gap-seconds`）**不参与忙闲时长/梯形功率积分**（避免把 4419s 缺口当成空闲），新增 summary 字段 `gaps`/`gap_count`/`gap_seconds`/`max_gap_seconds_observed`/`covered_seconds`，`kwh_per_day` 按有采样覆盖时长折算；`--check` 同时扫描最近 `--gap-check-hours` 窗口的缺口与阈值。
+  - 平均 TTFT 改用 `sec.ttft_n` 作分母（`ttft_s_delta / ttft_n_delta`），旧 JSONL 无该字段时回退 latency count 并在 `ttft_count_basis` 标记 `sec.lat_n_fallback`；summary 新增 `ttft_count`。
 
 退出码：`0=PASS`、`1=WARN`、`2=FAIL`。
 
@@ -73,7 +77,7 @@ python3 /root/route-a-1214/tools/unit_cost_report.py --self-test
 
 ## 3. 验证与未运行项
 
-已运行（只读/临时 fixture，不改线上）：`python -m py_compile tools/unit_cost_report.py`（RC=0）；`bash ops/dsv41-cost-sampler.sh --self-test`（PASS，RC=0，日志 `.gate-logs/cost-sampler-selftest.log`）；`bash ops/dsv41-unit-cost-report.sh --self-test`（PASS，RC=0，日志 `.gate-logs/unit-cost-report-selftest.log`，含 dummy 价格公式、非法 `--since` FAIL/2 与写输出失败 FAIL/2 校验）；`python tools/unit_cost_report.py --self-test`（PASS，RC=0）。`tools/docs-check.sh`、`tools/client-compat-smoke.py --dry-run` 另行通过。
+已运行（只读/临时 fixture，不改线上）：`python -m py_compile tools/unit_cost_report.py`（RC=0）；`bash ops/dsv41-cost-sampler.sh --self-test`（PASS，RC=0，日志 `.gate-logs/cost-sampler-selftest.log`）；`bash ops/dsv41-unit-cost-report.sh --self-test`（PASS，RC=0，日志 `.gate-logs/unit-cost-report-selftest.log`，含 dummy 价格公式、非法 `--since` FAIL/2 与写输出失败 FAIL/2 校验）；`python tools/unit_cost_report.py --self-test`（PASS，RC=0）。`tools/docs-check.sh`、`tools/client-compat-smoke.py --dry-run` 另行通过。第二轮复审后复跑：`unit_cost_report.py --self-test`、`route-a-cache-report.py --self-test`、`ops/dsv41-unit-cost-report.sh --self-test` 均 PASS（新增 counter 回退/多指标 reset 去重、4419s 缺口剔除、TTFT `sec.ttft_n`、70/85 阈值边界夹具；日志 `.gate-logs/cost-fix-20261225-selftests.log`、`cost-fix-20261225-py-compile.log`、`cost-fix-20261225-unit-cost-wrapper.log`）。
 
 线上验收（2026-12-25，PASS）：
 

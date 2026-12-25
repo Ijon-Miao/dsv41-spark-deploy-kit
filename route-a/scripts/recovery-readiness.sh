@@ -26,6 +26,10 @@
 #                     (FAIL when READINESS_MANIFEST_REQUIRED=1)
 #   rollback-dry-run  runs `rollback.sh --dry-run` and checks exit 0
 #   rto-baseline      state/rto-baseline.json recorded and fresh (WARN if absent)
+#   api-whitelist     tcp/8888 whitelist runtime: DSV41_API chain + INPUT jump +
+#                     dsv41-api-whitelist.service active/enabled + release assets
+#   host-whitelist    tcp/22,5900,8090,9101 whitelist runtime: DSV41_HOST chain +
+#                     INPUT jumps + dsv41-host-whitelist.service active/enabled
 #
 # Key paths can be overridden with env vars (see the block below) for fixtures.
 # Exit codes: 0 PASS, 1 WARN, 2 FAIL.
@@ -59,6 +63,11 @@ EXPECT_KEY_DIR_MODE="${READINESS_EXPECT_KEY_DIR_MODE:-700}"
 RTO_BASELINE_FILE="${READINESS_RTO_BASELINE:-$STATE_DIR/rto-baseline.json}"
 RTO_MAX_AGE_DAYS="${READINESS_RTO_MAX_AGE_DAYS:-90}"
 ROLLBACK_DRY_RUN="${READINESS_ROLLBACK_DRY_RUN:-1}"
+API_WHITELIST_REQUIRED="${READINESS_API_WHITELIST_REQUIRED:-1}"
+HOST_WHITELIST_REQUIRED="${READINESS_HOST_WHITELIST_REQUIRED:-1}"
+IPTABLES_BIN="${READINESS_IPTABLES_BIN:-iptables}"
+IP6TABLES_BIN="${READINESS_IP6TABLES_BIN:-ip6tables}"
+HOST_WHITELIST_PORTS=(22 5900 8090 9101)
 CONTAINER_NAME="${READINESS_CONTAINER_NAME:-dsv41-route-a-tf}"
 OLD_SERVICE="dsv41-flash-uncensored.service"
 SSH_RETRIES="${READINESS_SSH_RETRIES:-2}"
@@ -679,6 +688,101 @@ check_old_local_addresses() {
   fi
 }
 
+
+# --- firewall whitelist runtime ----------------------------------------------
+
+# Verify DSV41_API (tcp/8888) chain, INPUT jump, service state and release assets.
+check_api_whitelist() {
+  local -a problems=()
+  local rules="" active="" enabled=""
+
+  if [[ "$API_WHITELIST_REQUIRED" != "1" ]]; then
+    record api-whitelist WARN "disabled: READINESS_API_WHITELIST_REQUIRED=$API_WHITELIST_REQUIRED (whitelist runtime not checked)"
+    return 0
+  fi
+  [[ -x "$BASE/ops/dsv41-api-whitelist.sh" ]] || problems+=("missing/not executable $BASE/ops/dsv41-api-whitelist.sh")
+  [[ -f "$BASE/systemd/dsv41-api-whitelist.service" ]] || problems+=("missing $BASE/systemd/dsv41-api-whitelist.service")
+  if have systemctl; then
+    active="$(systemctl is-active dsv41-api-whitelist.service 2>/dev/null || true)"
+    enabled="$(systemctl is-enabled dsv41-api-whitelist.service 2>/dev/null || true)"
+    [[ "$active" == "active" ]] || problems+=("dsv41-api-whitelist.service is '${active:-unknown}' (expected active)")
+    case "$enabled" in
+      enabled|static|enabled-runtime|"") ;;
+      *) problems+=("dsv41-api-whitelist.service enabled='$enabled' (expected enabled)") ;;
+    esac
+  else
+    problems+=("systemctl unavailable")
+  fi
+  if have "$IPTABLES_BIN"; then
+    "$IPTABLES_BIN" -C INPUT -p tcp --dport 8888 -j DSV41_API 2>/dev/null ||
+      problems+=("INPUT jump missing: tcp/8888 -> DSV41_API")
+    rules="$("$IPTABLES_BIN" -S DSV41_API 2>/dev/null || true)"
+    if [[ -z "$rules" ]]; then
+      problems+=("chain DSV41_API missing or empty")
+    else
+      grep -q -- '-A DSV41_API -i lo -j ACCEPT' <<<"$rules" || problems+=("DSV41_API missing '-i lo ACCEPT'")
+      grep -q -- '-A DSV41_API -s 10.0.0.0/8 -j ACCEPT' <<<"$rules" || problems+=("DSV41_API missing 10.0.0.0/8 ACCEPT")
+      grep -q -- '-A DSV41_API -s 192.168.0.0/16 -j ACCEPT' <<<"$rules" || problems+=("DSV41_API missing 192.168.0.0/16 ACCEPT")
+      grep -q -- '-A DSV41_API -j DROP' <<<"$rules" || problems+=("DSV41_API missing DROP")
+    fi
+  else
+    problems+=("iptables unavailable: $IPTABLES_BIN (set READINESS_API_WHITELIST_REQUIRED=0 on hosts without it)")
+  fi
+  if (( ${#problems[@]} > 0 )); then
+    record api-whitelist FAIL "$(IFS='; '; echo "${problems[*]}")"
+  else
+    record api-whitelist PASS "DSV41_API chain rules + INPUT tcp/8888 jump + dsv41-api-whitelist.service active/enabled + release assets present"
+  fi
+}
+
+# Verify DSV41_HOST chain, INPUT jumps for host ports, service state and assets.
+check_host_whitelist() {
+  local -a problems=()
+  local rules="" active="" enabled="" port
+
+  if [[ "$HOST_WHITELIST_REQUIRED" != "1" ]]; then
+    record host-whitelist WARN "disabled: READINESS_HOST_WHITELIST_REQUIRED=$HOST_WHITELIST_REQUIRED (whitelist runtime not checked)"
+    return 0
+  fi
+  [[ -x "$BASE/ops/dsv41-host-whitelist.sh" ]] || problems+=("missing/not executable $BASE/ops/dsv41-host-whitelist.sh")
+  [[ -f "$BASE/systemd/dsv41-host-whitelist.service" ]] || problems+=("missing $BASE/systemd/dsv41-host-whitelist.service")
+  if have systemctl; then
+    active="$(systemctl is-active dsv41-host-whitelist.service 2>/dev/null || true)"
+    enabled="$(systemctl is-enabled dsv41-host-whitelist.service 2>/dev/null || true)"
+    [[ "$active" == "active" ]] || problems+=("dsv41-host-whitelist.service is '${active:-unknown}' (expected active)")
+    case "$enabled" in
+      enabled|static|enabled-runtime|"") ;;
+      *) problems+=("dsv41-host-whitelist.service enabled='$enabled' (expected enabled)") ;;
+    esac
+  else
+    problems+=("systemctl unavailable")
+  fi
+  if have "$IPTABLES_BIN"; then
+    for port in "${HOST_WHITELIST_PORTS[@]}"; do
+      "$IPTABLES_BIN" -C INPUT -p tcp --dport "$port" -j DSV41_HOST 2>/dev/null ||
+        problems+=("INPUT jump missing: tcp/$port -> DSV41_HOST")
+    done
+    rules="$("$IPTABLES_BIN" -S DSV41_HOST 2>/dev/null || true)"
+    if [[ -z "$rules" ]]; then
+      problems+=("chain DSV41_HOST missing or empty")
+    else
+      grep -Eq -- 'conntrack --ctstate (ESTABLISHED,RELATED|RELATED,ESTABLISHED) -j ACCEPT' <<<"$rules" ||
+        problems+=("DSV41_HOST missing ESTABLISHED,RELATED ACCEPT")
+      grep -q -- '-A DSV41_HOST -i lo -j ACCEPT' <<<"$rules" || problems+=("DSV41_HOST missing '-i lo ACCEPT'")
+      grep -q -- '-A DSV41_HOST -s 10.0.0.0/8 -j ACCEPT' <<<"$rules" || problems+=("DSV41_HOST missing 10.0.0.0/8 ACCEPT")
+      grep -q -- '-A DSV41_HOST -s 192.168.0.0/16 -j ACCEPT' <<<"$rules" || problems+=("DSV41_HOST missing 192.168.0.0/16 ACCEPT")
+      grep -q -- '-A DSV41_HOST -j DROP' <<<"$rules" || problems+=("DSV41_HOST missing DROP")
+    fi
+  else
+    problems+=("iptables unavailable: $IPTABLES_BIN (set READINESS_HOST_WHITELIST_REQUIRED=0 on hosts without it)")
+  fi
+  if (( ${#problems[@]} > 0 )); then
+    record host-whitelist FAIL "$(IFS='; '; echo "${problems[*]}")"
+  else
+    record host-whitelist PASS "DSV41_HOST chain rules + INPUT jumps tcp/${HOST_WHITELIST_PORTS[*]} + dsv41-host-whitelist.service active/enabled + release assets present"
+  fi
+}
+
 # --- manifest / rollback dry-run / RTO ---------------------------------------
 
 # Map a manifest path to a path relative to BASE. Prints empty for skipped paths.
@@ -975,6 +1079,8 @@ main() {
   check_manifest
   check_rollback_dry_run
   check_rto_baseline
+  check_api_whitelist
+  check_host_whitelist
 
   duration="$(awk -v start="$START_EPOCH" -v end="$(date +%s)" 'BEGIN { printf "%.0f", end - start }')"
   if (( FAIL_COUNT > 0 )); then
