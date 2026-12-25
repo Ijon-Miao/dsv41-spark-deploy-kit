@@ -1,0 +1,33 @@
+[Unit]
+Description=route-a read-only storage inventory (root disk, inode dedup, kvcache, docker df; no delete/move/prune)
+Documentation=file:///root/route-a-1214/docs/storage-lifecycle.md
+After=network-online.target docker.service
+Wants=network-online.target
+ConditionPathExists=/root/route-a-1214/ops/dsv41-storage-inventory.sh
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+Environment=STORAGE_SSH_KEY=/root/.ssh/id_ed25519
+ExecStart=/root/route-a-1214/ops/dsv41-storage-inventory.sh
+StandardOutput=journal
+StandardError=journal
+# PASS=0, WARN=1 均视为定时巡检成功；FAIL=2 让 unit 进入 failed 以便告警
+SuccessExitStatus=0 1
+TimeoutStartSec=1800
+Nice=10
+IOSchedulingClass=idle
+# 只读巡检（【无需回滚】）：生产路径只读，仅允许 PrivateTmp 临时目录用于去重统计
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

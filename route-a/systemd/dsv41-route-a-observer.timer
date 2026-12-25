@@ -1,0 +1,13 @@
+[Unit]
+Description=Route-A SLI observer timer (every 30s, accuracy 5s)
+Documentation=file:///root/route-a-1214/README.md
+
+[Timer]
+OnActiveSec=20s
+OnUnitActiveSec=30s
+AccuracySec=5s
+Persistent=true
+Unit=dsv41-route-a-observer.service
+
+[Install]
+WantedBy=timers.target

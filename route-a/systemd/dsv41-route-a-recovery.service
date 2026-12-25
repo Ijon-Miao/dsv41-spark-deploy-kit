@@ -1,0 +1,18 @@
+[Unit]
+Description=Single-writer route-a recovery controller (timer entry)
+After=network-online.target docker.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+# AUTO_HEAL defaults to observe: first_enabled_epoch is recorded and actions are
+# suppressed for 24h (observe_until_epoch = first_enabled_epoch + 86400), then
+# automatic recovery becomes eligible. AUTO_HEAL=1 (drop-in/override) enables
+# immediate actions; AUTO_HEAL=0 disables actions permanently. Do not hardcode AUTO_HEAL=1.
+# AUTO_ROLLBACK stays 0 by default (never switch stacks automatically unless configured).
+ExecStart=/root/route-a-1214/scripts/recovery-controller.sh --timer
+# A restart action may wait on the drain/start path; keep the lease and timeout aligned.
+TimeoutStartSec=1800

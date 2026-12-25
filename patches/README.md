@@ -37,7 +37,7 @@ upstream revision.
 
 1. define `API_KEY_FILE`, ensure it exists, and add an `api_curl` helper after the `URL=` line;
 2. add `--api-key-file "$API_KEY_FILE" --metrics-open` to rank 0's `SERVE`;
-3. mount `/run/dsv41-1017` (the **directory**, not the file) into rank 0;
+3. mount `/run/dsv41-flash` (the **directory**, not the file) into rank 0;
 4. use `api_curl` for the `/v1/models` readiness loop;
 5. use `api_curl` for the smoke-test chat request.
 
@@ -49,4 +49,4 @@ asserts each anchor is unique and refuses to patch an unexpected file.
 
 The generator replaces the key file atomically (`mktemp` + `mv`). A single-file bind mount
 would pin the old inode, so the engine's hot reload would never see a new key. Mounting
-`/run/dsv41-1017` keeps the path live.
+`/run/dsv41-flash` keeps the path live.

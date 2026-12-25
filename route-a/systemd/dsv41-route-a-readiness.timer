@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the route-a recovery readiness gate daily at 04:30
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+AccuracySec=1min
+Unit=dsv41-route-a-readiness.service
+
+[Install]
+WantedBy=timers.target

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Install per-start SHA-256 API-key auth for the dsv41-1017 TensorFold service.
+"""Install per-start SHA-256 API-key auth for the dsv41-flash TensorFold service.
 
-Run this ON THE HEAD, after the recipe is at /root/dsv41-1017 and the service starts
+Run this ON THE HEAD, after the recipe is at /root/dsv41-flash and the service starts
 once. It writes:
 
-  /root/dsv41-1017/scripts/gen-api-key.sh
-  /root/dsv41-1017/start.sh          (5 changes; backup: start.sh.bak-api-key)
-  /etc/systemd/system/dsv41-1017.service.d/20-api-key.conf
+  /root/dsv41-flash/scripts/gen-api-key.sh
+  /root/dsv41-flash/start.sh          (5 changes; backup: start.sh.bak-api-key)
+  /etc/systemd/system/dsv41-flash.service.d/20-api-key.conf
 
-It does not restart the model. Review the files, then `systemctl restart dsv41-1017`.
+It does not restart the model. Review the files, then `systemctl restart dsv41-flash`.
 
 Idempotent: re-running it rewrites the generator/drop-in and skips an already patched
 start.sh.
@@ -18,9 +18,9 @@ import pathlib
 import shutil
 import subprocess
 
-BASE = pathlib.Path("/root/dsv41-1017").resolve()
+BASE = pathlib.Path("/root/dsv41-flash").resolve()
 SCRIPTS = (BASE / "scripts").resolve()
-UNITD = pathlib.Path("/etc/systemd/system/dsv41-1017.service.d").resolve()
+UNITD = pathlib.Path("/etc/systemd/system/dsv41-flash.service.d").resolve()
 
 START = (BASE / "start.sh").resolve()
 GEN = (SCRIPTS / "gen-api-key.sh").resolve()
@@ -40,21 +40,21 @@ GEN_SH = r"""#!/usr/bin/env bash
 # start.sh passes the file to rank 0 with --api-key-file.
 set -euo pipefail
 umask 077
-install -d -m 0700 /run/dsv41-1017
-tmp=$(mktemp /run/dsv41-1017/.api-key.XXXXXX)
+install -d -m 0700 /run/dsv41-flash
+tmp=$(mktemp /run/dsv41-flash/.api-key.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
 head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 > "$tmp"
 chmod 0600 "$tmp"
-mv -f "$tmp" /run/dsv41-1017/api-key
+mv -f "$tmp" /run/dsv41-flash/api-key
 trap - EXIT
-printf 'dsv41-1017 API KEY: %s\n' "$(cat /run/dsv41-1017/api-key)"
+printf 'dsv41-flash API KEY: %s\n' "$(cat /run/dsv41-flash/api-key)"
 """
 
 DROPIN_CONF = r"""[Service]
 # Fresh random SHA-256 API key on every start (boot and manual restart).
-ExecStartPre=/root/dsv41-1017/scripts/gen-api-key.sh
+ExecStartPre=/root/dsv41-flash/scripts/gen-api-key.sh
 # Keep the key at the end of the journal, so `systemctl status` shows this start's key.
-ExecStartPost=/bin/sh -c 'echo; echo "dsv41-1017 API KEY: $(cat /run/dsv41-1017/api-key)"'
+ExecStartPost=/bin/sh -c 'echo; echo "dsv41-flash API KEY: $(cat /run/dsv41-flash/api-key)"'
 """
 
 START_BLOCK = r'''
@@ -62,8 +62,8 @@ START_BLOCK = r'''
 # SHA-256 key to tmpfs. The engine enforces it via --api-key-file; this script mounts the
 # file into rank 0 and sends the key in its readiness/smoke checks. A manual ./start.sh
 # reuses the current key, or makes one when the file is absent.
-API_KEY_FILE=/run/dsv41-1017/api-key
-if [[ ! -r "$API_KEY_FILE" ]]; then /root/dsv41-1017/scripts/gen-api-key.sh >/dev/null; fi
+API_KEY_FILE=/run/dsv41-flash/api-key
+if [[ ! -r "$API_KEY_FILE" ]]; then /root/dsv41-flash/scripts/gen-api-key.sh >/dev/null; fi
 SERVICE_KEY=$(cat "$API_KEY_FILE")
 api_curl() { curl -H "Authorization: Bearer $SERVICE_KEY" "$@"; }
 '''
@@ -97,7 +97,7 @@ else:
         s,
         'here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS -v "$HF_CACHE:/hf:ro")\n',
         'here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS -v "$HF_CACHE:/hf:ro")\n'
-        'here+=(-v /run/dsv41-1017:/run/dsv41-1017:ro)\n',
+        'here+=(-v /run/dsv41-flash:/run/dsv41-flash:ro)\n',
         "rank 0 docker run",
     )
     s = patch_once(
@@ -134,7 +134,7 @@ print("daemon-reload ->", r.returncode)
 print("\n--- patched lines ---")
 for i, line in enumerate(START.read_text(encoding="utf-8").splitlines(), 1):
     if any(k in line for k in ("API_KEY_FILE", "SERVICE_KEY", "api_curl",
-                               "api-key-file", "metrics-open", "dsv41-1017:/run")):
+                               "api-key-file", "metrics-open", "dsv41-flash:/run")):
         print("%4d: %s" % (i, line))
 
 print("\n--- drop-in ---")

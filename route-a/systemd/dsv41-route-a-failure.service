@@ -1,0 +1,12 @@
+[Unit]
+Description=Record dsv41-route-a failure event (OnFailure entry; no direct action)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+# Only records the event and phase in state/recovery.json + logs/recovery-events.jsonl.
+# It never restarts or rolls back; the recovery controller timer decides actions.
+ExecStart=/root/route-a-1214/scripts/recovery-controller.sh --on-failure
+TimeoutStartSec=30

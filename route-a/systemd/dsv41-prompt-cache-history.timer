@@ -1,0 +1,12 @@
+[Unit]
+Description=Sample route-a prompt cache history every 5 minutes
+
+[Timer]
+OnActiveSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=true
+Unit=dsv41-prompt-cache-history.service
+
+[Install]
+WantedBy=timers.target

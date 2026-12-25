@@ -1,0 +1,26 @@
+[Unit]
+Description=DeepSeek-V4.1-Flash-1214 Uncensored + route-a NVMe prompt cache (4x DGX Spark ring)
+Documentation=file:///root/route-a-1214/README.md
+After=network-online.target docker.service nvidia-persistenced.service dsv41-fabric-routes.service
+Wants=network-online.target dsv41-fabric-routes.service
+Requires=docker.service
+Conflicts=dsv41-flash-uncensored.service dsv41-flash.service
+# OnFailure only records an event/state; scripts/recovery-controller.sh is the single writer.
+OnFailure=dsv41-route-a-failure.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+Environment=WAIT_TIMEOUT=600
+ExecStart=/root/route-a-1214/start-switchless.sh
+ExecStop=/root/route-a-1214/stop.sh
+TimeoutStartSec=0
+# stop.sh drains up to DRAIN_TIMEOUT=900s, then docker stop -t 30: leave headroom.
+TimeoutStopSec=960
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

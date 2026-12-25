@@ -1,0 +1,111 @@
+# SLI 观测与外部合成探测（observability）
+
+在无 Prometheus 的前提下提供 **30s 粒度时序 SLI 历史**（默认保留 14 天）与 **rank3 外部合成探针**（每 60s），覆盖 `reliability-sli-history-probe`。所有采集均为只读，不重启服务、不打印/落盘 API key 与 prompt 文本。
+
+| 组件 | 位置（线上 `/root/route-a-1214`） | 触发 | 写范围 |
+|---|---|---|---|
+| SLI observer | `scripts/observer.sh`（`dsv41-route-a-observer.service`）+ `dsv41-route-a-observer.timer`（每 30s） | 30s | `state/observer/YYYY-MM-DD.jsonl.gz`、`state/observer-status.json`（自身目录） |
+| SLI 查询 | `scripts/route-a-sli` → `tools/route-a-sli.py` | 按需（只读） | 不写 |
+| 外部合成探针（rank3） | `scripts/external-probe.sh`（`dsv41-route-a-probe.service`）+ `dsv41-route-a-probe.timer`（每 60s，仅 rank3） | 60s | rank3 `state/probe/YYYYMMDD.jsonl`（自身目录） |
+| 探针拉取 | observer 每 120s 经环网 SSH 拉取 rank3 `state/probe/` | 内嵌于 observer | 仅读远端、写本地 observer 样本 |
+
+---
+
+## 1. SLI observer（rank0）
+
+### 1.1 采集内容
+
+每次 30s 采样（`observer.sh` 头部与内嵌 Python 配置）：
+
+- `GET /health` 与 `GET /metrics`（`/metrics` 需 key 时仅在进程内读取 `/run/dsv41-flash/api-key`，**从不打印或存储**）。
+- `/metrics` 计数器快照（每个样本保存累计值，区间差值/占比由 `route-a-sli` 或离线差分计算）：`requests_total`（按 `key`/状态聚合）、`prompt_tokens_total`、`prompt_tokens_cached_total`、`generation_tokens_total`、`reasoning_tokens_total`（按 `effort` 标签聚合为 `reasoning_tokens_total` 与 `reasoning_tokens_by_effort`；`compute_delta` 目前不对其做区间差分，逐区间 decode 占比需离线差分）、直方图（TTFT `time_to_first_token_seconds` 与总延迟 `request_latency_seconds` 的 count+sum；`request_prefill_seconds`/`request_decode_seconds` 暂不写入 observer 快照）、`requests_running`、`requests_waiting`。请求日志 `done` 行同时输出 `reasoning=<n>` 与 `effort=<label>`。
+- 4 个容器状态（本地 docker + 环网 SSH 至 rank1/2/3）：2 分钟一次 worker 容器 + kvcache 探针；5 分钟一次系统/日志采样（`/proc/meminfo`、`/proc/pressure`、rank0 与 worker `docker logs --since 5m 2>&1` 的 error/warn 计数、`journalctl -k` 的 `NV_ERR_NO_MEMORY` 计数；不运行 `nvidia-smi`，不额外解析 Xid，也不检查 state 体积）。
+- rank3 外部探针结果拉取（120s 一次，默认 `root@198.18.0.1:/root/route-a-1214/state/probe`）。
+- 本地容器 kvcache（`/root/route-a-1214/kvcache`）文件数/字节与增长趋势（`OBSERVER_KVCACHE_QUOTA_GIB` 默认 200）。
+
+### 1.2 输出与保留
+
+- 历史文件：`state/observer/YYYY-MM-DD.jsonl.gz`（按天 gzip 轮转）；默认 `OBSERVER_KEEP_DAYS=14`、`OBSERVER_MAX_BYTES=200 MiB`（仅清理自身目录旧文件）。
+- 最新状态：`state/observer-status.json`（备份旧副本 + 原子替换），包含每项检查的 PASS/WARN/FAIL 与摘要。
+- 锁：`state/observer/observer.lock`（flock；无 flock 时 mkdir 回退）；锁忙时 `OBSERVER WARN busy-skip` 并退出 0，不排队。
+
+### 1.3 判定与阈值（`observer.sh` 常量）
+
+| 检查 key | 阈值/规则 | 级别 |
+|---|---|---|
+| `health` | `/health` 请求失败或 HTTP 非 200 → FAIL；HTTP 200 但 body 非合法 JSON 或 `status` 缺失 → WARN（observer 不校验 status 枚举；`ok`/`draining`/`degraded` 枚举由 rank3 `external-probe.sh` 校验） | WARN/FAIL |
+| `http_5xx` | 5 分钟窗口内 5xx delta `>0` 记 WARN；同时 5xx 比例 `>0.005`（0.5%）升级 FAIL | WARN/FAIL |
+| `queue` | `requests_waiting` 连续 `3` 次采样 > 0 | WARN |
+| `ttft_p95` | TTFT P95 相对 1h 基线 `> 2.0×`（至少 3 个当前样本 + 10 个基线样本） | WARN |
+| `cache_hit` | 缓存命中率下降绝对值 `≥ 0.20` 或相对 `> 0.5`（prompt 增量 ≥1024、基线 ≥4096 才判定） | WARN |
+| `kvcache` | 使用率 `>70%` WARN、`>85%` FAIL（配额 200 GiB）；预计到 80% 配额 `<24h` WARN（按 ≥600s 增长跨度估算） | WARN/FAIL |
+| `probe` | rank3 探针超过 `180s` 未更新判定 stale | WARN |
+| `clock` | NTP stratum `≥10` WARN；offset `>100ms` WARN、`>1000ms` FAIL；与上一份 5 分钟样本相比 `stratum`/`ref_id`/`ref_name`/`ntp_synchronized` 任一变化 → `clock_change` WARN | WARN/FAIL |
+| `containers`/`workers` | 容器非 Running / worker 不可达 | WARN/FAIL |
+| `logs`/`nv_err`/`state` | `logs`：rank0 与 worker 容器的 `docker logs --since 5m 2>&1` 中 error/panic/fatal 与 warn 行数增量（>0 WARN）；`nv_err`：`journalctl -k` 近 6 分钟 `NV_ERR_NO_MEMORY` 行数（>0 WARN）；`state`：仅 `state.json` 无法解析时 `state_corrupt` WARN（无 state 体积检查） | WARN |
+
+- 退出码：`0=PASS`、`1=WARN`、`2=FAIL`；unit 配置 `SuccessExitStatus=0 1`（WARN 是 rank0 本地时钟 stratum=10 下的常态基线，只有 FAIL 标记 unit failed 以便告警）。
+- 运行模式：
+  ```bash
+  OBSERVER_STATE_DIR=/root/route-a-1214/state /root/route-a-1214/scripts/observer.sh --once    # timer 使用
+  OBSERVER_STATE_DIR=/root/route-a-1214/state /root/route-a-1214/scripts/observer.sh --check   # 只读校验，不写
+  OBSERVER_STATE_DIR=/root/route-a-1214/state /root/route-a-1214/scripts/observer.sh --self-test # mktemp 临时目录自测
+  ```
+  （`--check`/`--self-test` 为只读/临时目录模式；写模式只写 `OBSERVER_STATE_DIR` 下的自身文件。）
+
+---
+
+## 2. SLI 查询（`scripts/route-a-sli` → `tools/route-a-sli.py`）
+
+```bash
+# 最近 10 分钟 / 1 小时 / 24 小时
+/root/route-a-1214/scripts/route-a-sli --since 10m
+/root/route-a-1214/scripts/route-a-sli --since 1h --json
+/root/route-a-1214/scripts/route-a-sli --from 2026-12-24T12:00:00Z --to 2026-12-24T13:00:00Z --json
+/root/route-a-1214/scripts/route-a-sli --observer-dir /root/route-a-1214/state/observer --since 24h
+/root/route-a-1214/tools/route-a-sli.py --self-test
+```
+
+输出（只读历史，不访问服务）：
+
+- 可用性（`requests_total` 区间增量的 `1 - 5xx/总请求`，并给出 API 与 `unauthenticated` 拆分；`/health` 非 200 只累计到 downtime，不计入可用性）；
+- 请求计数（按状态码、按 key label / `unauthenticated`）；
+- TTFT / 总延迟 **P50/P95/P99**（由 `/metrics` 直方图桶差值计算；仅采集 TTFT 与 total 两种延迟直方图）；
+- prompt cache 命中率、队列峰值、kvcache 使用量/增长/ETA；
+- **restart 事件与停机时间**（当 `/metrics` 计数器回退时判定 `restart_detected=true`）；
+- 时钟状态（stratum/offset）。
+
+口径说明（`tools/route-a-sli.py` 常量）：
+
+- `requests_total` **包含**未鉴权的 `/health`、`/metrics` 200 响应，以及未鉴权访问 `/v1/models`、`/v1/capabilities` 的 401；与 access log 的 POST 计数对账时应排除 `key='unauthenticated'`。
+- 停机时间按 30s 采样粒度累加连续 `health!=200` 区间；短于一个采样间隔的重启可能显示 0 downtime，但仍会出现在 restart 事件中。
+- 窗口差值从 `--since` 之前最近一个基线样本开始，边界误差最多一个 30s 样本间隔。
+
+---
+
+## 3. rank3 外部合成探针（`scripts/external-probe.sh`）
+
+目的：把“本机 `/health`”与“真实访问路径”解耦，验证环网到 rank0 API 的入口可用性与鉴权门。
+
+- 部署位置：仅 rank3（`WORKER3` = `root@198.18.0.1` / spark4），由 `release-route-a.sh --apply` 安装 `scripts/external-probe.sh` 与 `systemd/dsv41-route-a-probe.{service,timer}` 并启用 timer（`--no-restart` 不安装）。
+- 目标：`PROBE_TARGET_BASE=http://192.0.2.1:8888`（环网 rank0 入口，可由 `PROBE_TARGET_BASE`/`PROBE_HEALTH_URL`/`PROBE_MODELS_URL` 覆盖）。
+- 检查（**不读取、不使用、不打印任何 API key**）：
+  1. `GET /health` → 期望 HTTP 200 且 `status ∈ {ok, draining, degraded}`；
+  2. `GET /v1/models`（不带 key）→ 期望 HTTP **401**。
+- 判定/退出码：`0=PASS`、`1=WARN`（连接/超时/其他 HTTP 码；环网抖动不让 observer 卡死）、`2=FAIL`（health 200 但 status 非法、health 5xx、或未鉴权 `/v1/models` 返回 2xx）；unit `SuccessExitStatus=0 1`。
+- 输出：rank3 `state/probe/YYYYMMDD.jsonl`（追加；自有文件按 `PROBE_KEEP_DAYS=14`、`PROBE_MAX_BYTES=20 MiB` 清理）。
+- 运行模式：`--once`（timer）、`--check`（只读）、`--self-test`（临时 fixture）。
+
+---
+
+## 4. 基线、验收与未完成观测项
+
+- **时间锚点与离线基线**：`README.md` 声明 rank0 为集群时间锚点（worker/探针日志时间以此为准）；当前未接外源 NTP/PTP，接受离线/本地时钟基线，由 observer 的 stratum/offset 阈值告警与 `clock_change`（stratum/ref_id/ref_name/ntp_synchronized 变更）兜底；接入外源后基线随实测收敛。
+- 2026-12-24 基线事实（Value Plan `reliability-sli-history-probe`）：rank0 时钟 stratum 10、rank3 offset 52µs；kvcache 观测增长 2.3–8.4 GiB/h 时，到 80% 配额（160 GiB）约 15–56h，可供提前排期。
+- 线上验收（2026-12-25，PASS）：
+  1. `observer.sh --once` 运行（rc=1 WARN）并追加样本；`state/observer/2026-12-25.jsonl.gz` 生成 20 个样本、20/20 为合法 JSON（字段 `v/ts/iso/host/level/health/metrics_ok/delta/m/queue/kv/probe/sys/alerts`；无 key/bearer/prompt_text token）；`dsv41-route-a-observer.timer` enabled+active（30s）；`observer-status.json`：13 checks PASS，`clock` WARN（stratum 10 ≥10，RefID 本地/离线基线），`probe` PASS（age 10.9s），`alerts=[clock_stratum]`。
+  2. `scripts/route-a-sli --since 10m` rc=0：availability **100.00%**（108 total、0 5xx；api 39/100%、unauth 69）；`--since 20m` 覆盖排空/故障注入窗口（03:36:23–03:56:23Z）：samples=39、availability 99.37%（636 total、5xx=4；api 349/98.85%）、requests 200=586/400=30/401=16/500=4、TTFT n=279 P50=716.3ms P95=2455.3ms、cache hit 98.5%、kvcache 19.5%，restarts=2（03:51:44 与 03:54:47 local，`reasons=counter_rollback`）、downtime 185.6s——停机/5xx 来自本次人为排空停启与 rank3 故障注入，属预期测试窗口。
+  3. rank3 外部探针：`dsv41-route-a-probe.timer` enabled+active，`external-probe.sh --once` PASS（health 200、未鉴权 `/v1/models` 401，probe age 10.9s）。
+  4. 夹具/回归：`observer-selftest.log`（46/46 checks，RC=0）、`route-a-sli-selftest.log`（15/15 checks，RC=0）、`storage-inventory-selftest.log`（7/7，RC=0）通过（见 `.gate-logs/`）。
+- 尚未完成的观测项：24h soak（`route-a-sli --since 24h` 输出可用性、TTFT P95、kvcache ETA；`requests_total` 增量与 access log POST 数对账排除 `unauthenticated`；`state` 用量 <10 MB/天；journal 无异常）；`clock` WARN 为当前已知基线（未接外源 NTP/PTP），接入后随实测收敛。
+- 只读查询不影响服务；observer 单次开销 <1s/30s，14 天历史磁盘 <50 MB（压缩后约 1–2 MB/天）。

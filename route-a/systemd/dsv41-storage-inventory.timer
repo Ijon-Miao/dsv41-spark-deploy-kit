@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily route-a storage lifecycle inventory (read-only, PASS/WARN/FAIL summary to journal)
+Documentation=file:///root/route-a-1214/docs/storage-lifecycle.md
+
+[Timer]
+OnCalendar=*-*-* 03:40:00
+RandomizedDelaySec=600
+Persistent=true
+Unit=dsv41-storage-inventory.service
+
+[Install]
+WantedBy=timers.target

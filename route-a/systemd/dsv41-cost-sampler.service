@@ -1,0 +1,19 @@
+[Unit]
+Description=route-a unit cost telemetry sampler (read-only /metrics + GPU rail, appends own telemetry)
+Documentation=file:///root/route-a-1214/README.md
+After=dsv41-route-a.service local-fs.target
+ConditionPathExists=/root/route-a-1214/ops/dsv41-cost-sampler.sh
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+ExecStart=/root/route-a-1214/ops/dsv41-cost-sampler.sh --once
+TimeoutStartSec=30
+SuccessExitStatus=0 1
+Nice=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,7 @@
-# /etc/systemd/system/dsv41-1017.service
+# /etc/systemd/system/dsv41-flash.service
 [Unit]
-Description=DeepSeek-V4.1-Flash-1017 TensorFold native NVFP4 (4x DGX Spark ring)
-Documentation=file:///root/dsv41-1017/README.md
+Description=DeepSeek-V4.1-Flash-1214 TensorFold native NVFP4 (4x DGX Spark ring)
+Documentation=file:///root/dsv41-flash/README.md
 After=network-online.target docker.service nvidia-persistenced.service
 Wants=network-online.target
 Requires=docker.service
@@ -10,12 +10,12 @@ StartLimitIntervalSec=0
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-WorkingDirectory=/root/dsv41-1017
+WorkingDirectory=/root/dsv41-flash
 # systemd does not set HOME; the recipe's config.sh runs with set -u
 Environment=HOME=/root
 Environment=WAIT_TIMEOUT=3600
-ExecStart=/root/dsv41-1017/start-switchless.sh
-ExecStop=/root/dsv41-1017/stop.sh
+ExecStart=/root/dsv41-flash/start-switchless.sh
+ExecStop=/root/dsv41-flash/stop.sh
 TimeoutStartSec=0
 Restart=on-failure
 RestartSec=60

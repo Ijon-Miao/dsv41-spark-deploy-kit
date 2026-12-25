@@ -1,4 +1,4 @@
-# /etc/systemd/system/dsv41-1017.service.d/10-ring.conf
+# /etc/systemd/system/dsv41-flash.service.d/10-ring.conf
 #
 # Replace the addresses with your own ring's management addresses.
 # Keep WORKER/WORKER2/WORKER3 in physical ring order.

@@ -1,0 +1,22 @@
+[Unit]
+Description=Route-A external synthetic probe (rank3 -> rank0 ring API 192.0.2.1:8888, no API key)
+Documentation=file:///root/route-a-1214/README.md
+After=network-online.target
+Wants=network-online.target
+# Read-only probe on rank3 (spark4 / 203.0.113.13): checks /health 200 and unauthenticated /v1/models 401.
+# Writes only state/probe/YYYYMMDD.jsonl under /root/route-a-1214.
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+Environment=PROBE_TARGET_BASE=http://192.0.2.1:8888
+ExecStart=/root/route-a-1214/scripts/external-probe.sh --once
+TimeoutStartSec=20
+Nice=10
+IOSchedulingClass=idle
+# exit 0 PASS and exit 1 WARN (ring path jitter) are expected timer outcomes; exit 2 FAIL marks the unit failed.
+SuccessExitStatus=0 1
+
+[Install]
+WantedBy=multi-user.target

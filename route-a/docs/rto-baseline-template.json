@@ -1,0 +1,14 @@
+{
+  "schema": "route-a-rto-baseline/v1",
+  "samples": 3,
+  "cold_start_seconds": 0.0,
+  "rollback_seconds": 0.0,
+  "stop_started_at": "YYYY-MM-DDTHH:MM:SS+00:00",
+  "ready_at": "YYYY-MM-DDTHH:MM:SS+00:00",
+  "models_http_status": 200,
+  "key_restored_from_backup": true,
+  "failure_reason": "",
+  "updated_at": "YYYY-MM-DDTHH:MM:SS+00:00",
+  "operator": "",
+  "notes": "Record >=3 maintenance-window drills: stop/start timestamps, /v1/models status, key restore result and rollback_seconds (<=180s); write to /root/route-a-1214/state/rto-baseline.json."
+}

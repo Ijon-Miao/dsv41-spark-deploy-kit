@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the single-writer route-a recovery controller every 30s
+
+[Timer]
+OnActiveSec=30s
+OnUnitActiveSec=30s
+AccuracySec=5s
+Persistent=true
+Unit=dsv41-route-a-recovery.service
+
+[Install]
+WantedBy=timers.target

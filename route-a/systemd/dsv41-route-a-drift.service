@@ -1,0 +1,14 @@
+[Unit]
+Description=route-a deployment SHA-256 drift check (read-only)
+Documentation=file:///root/route-a-1214/README.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+ExecStart=/root/route-a-1214/scripts/drift-check.sh
+TimeoutStartSec=180
+Nice=10
+StandardOutput=journal
+StandardError=journal

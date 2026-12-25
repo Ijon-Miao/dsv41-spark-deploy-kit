@@ -11,8 +11,8 @@ Reference diff for the API-key changes to start.sh. Apply with
 +# dsv41 API key: scripts/gen-api-key.sh (systemd ExecStartPre) writes this start's random SHA-256 key to tmpfs.
 +# The engine enforces it through --api-key-file, this script mounts the file into rank 0, and the readiness and
 +# smoke checks below send it. A manual ./start.sh reuses the current key, or makes one when the file is absent.
-+API_KEY_FILE=/run/dsv41-1017/api-key
-+if [[ ! -r "$API_KEY_FILE" ]]; then /root/dsv41-1017/scripts/gen-api-key.sh >/dev/null; fi
++API_KEY_FILE=/run/dsv41-flash/api-key
++if [[ ! -r "$API_KEY_FILE" ]]; then /root/dsv41-flash/scripts/gen-api-key.sh >/dev/null; fi
 +SERVICE_KEY=$(cat "$API_KEY_FILE")
 +api_curl() { curl -H "Authorization: Bearer $SERVICE_KEY" "$@"; }
  running_here()   { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
@@ -25,7 +25,7 @@ Reference diff for the API-key changes to start.sh. Apply with
 +SERVE+=(--api-key-file "$API_KEY_FILE" --metrics-open)
  SERVE+=("$@")
  here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS -v "$HF_CACHE:/hf:ro")
-+here+=(-v /run/dsv41-1017:/run/dsv41-1017:ro)
++here+=(-v /run/dsv41-flash:/run/dsv41-flash:ro)
  [[ "$ENGRAM_PACKED" != 1 ]] || here+=(-v "$(packed_dir_here):/engram-packed:ro")
  [[ "$RDMA" == 0 ]] || ENV0+=("TF_RDMA_DEVICES=${NODE_HCAS[0]}")
  for x in "${ENV0[@]}" "${ENGINE_ENV[@]}"; do here+=(-e "$x"); done

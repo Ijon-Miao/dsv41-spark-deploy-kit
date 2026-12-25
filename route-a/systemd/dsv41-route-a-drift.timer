@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the route-a deployment drift check daily at 05:20
+
+[Timer]
+OnCalendar=*-*-* 05:20:00
+Persistent=true
+AccuracySec=1min
+Unit=dsv41-route-a-drift.service
+
+[Install]
+WantedBy=timers.target

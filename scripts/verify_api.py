@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a running dsv41-1017 endpoint: health, auth, chat, multimodal, metrics.
+"""Verify a running dsv41-flash endpoint: health, auth, chat, multimodal, metrics.
 
 Environment:
   DSV41_BASE_URL     required, e.g. http://192.0.2.1:8888

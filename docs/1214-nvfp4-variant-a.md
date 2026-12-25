@@ -68,7 +68,7 @@ spark1(r0) --192.0.2.0/24-- spark2 --198.51.100.0/24-- spark3 --203.0.113.0/24--
 - 4 台 NVIDIA DGX Spark（GB10，aarch64，约 121 GiB 统一内存，Ubuntu 24.04），2 个 CX7 口按环接线，无外网。
 - head 上 Docker、systemd、`nvidia-persistenced`；三台 worker 上 `docker.service`、`dsv41-fabric-routes.service`。
 - 转换/校验脚本使用容器 `<IMAGE_TAG>` 内的 Python 3、`numpy`、`torch`、`safetensors`；宿主机不需要 `numpy`。
-- 配方：`/root/dsv41-1017/`（`start-switchless.sh`、`start.sh`、`stop.sh`、`scripts/prepare.sh`、`scripts/config.sh`、`scripts/local.sh`、`model/chat_template.jinja`）。
+- 配方：`/root/dsv41-flash/`（`start-switchless.sh`、`start.sh`、`stop.sh`、`scripts/prepare.sh`、`scripts/config.sh`、`scripts/local.sh`、`model/chat_template.jinja`）。
 - 源权重：`/models/DeepSeek-V4.1-Flash-1214-src`（48 shards，约 476 GiB）。
 - 参考：`/models/DeepSeek-V4.1-Flash-1017-NVFP4`（400 GB，只读参考）。
 - A 输出：`/models/DeepSeek-V4.1-Flash-1214-NVFP4`（约 400 GB）。
@@ -221,7 +221,7 @@ rsync -aH --partial --inplace --info=progress2 \
 
 ### 4.2 A 的 `scripts/local.sh`
 
-在 head 的 `/root/dsv41-1017/scripts/local.sh` 写入（占位地址按实际环网替换）：
+在 head 的 `/root/dsv41-flash/scripts/local.sh` 写入（占位地址按实际环网替换）：
 
 ```bash
 WORKER=192.0.2.2              # spark2
@@ -250,7 +250,7 @@ OFFLINE_BUILD=1
 ### 4.3 prepare 与启动
 
 ```bash
-cd /root/dsv41-1017
+cd /root/dsv41-flash
 ./scripts/prepare.sh
 # 成功结尾：
 #   [prepare.sh] Done: all 4 Sparks are ready.
@@ -258,23 +258,23 @@ cd /root/dsv41-1017
 
 systemd（仓库内模板）：
 
-- `/etc/systemd/system/dsv41-1017.service`；
+- `/etc/systemd/system/dsv41-flash.service`；
 - drop-in `10-ring.conf`（必须含 `HOME=/root` 与环网 worker 地址）；
 - drop-in `20-api-key.conf`（每次启动 `gen-api-key.sh` 生成随机 key）；
 - 启动：
 
 ```bash
 systemctl daemon-reload
-systemctl enable --now dsv41-1017.service
-systemctl is-enabled dsv41-1017.service
-systemctl is-active dsv41-1017.service
+systemctl enable --now dsv41-flash.service
+systemctl is-enabled dsv41-flash.service
+systemctl is-active dsv41-flash.service
 ```
 
 ### 4.4 服务验收
 
 ```bash
 curl -s http://127.0.0.1:8888/health; echo
-read -r DSV41_API_KEY < /run/dsv41-1017/api-key
+read -r DSV41_API_KEY < /run/dsv41-flash/api-key
 curl -s -H "Authorization: Bearer $DSV41_API_KEY" http://127.0.0.1:8888/v1/models; echo
 curl -s -H "Authorization: Bearer $DSV41_API_KEY" \
   -H 'Content-Type: application/json' \
@@ -292,7 +292,7 @@ unset DSV41_API_KEY
 使用与 B 完全相同的 `bench_api.py`（`DSV41_API_KEY` 环境变量传 key，stdout JSON/stderr 日志，视频素材用 `DSV41_VIDEO_4S`/`DSV41_VIDEO_30S`）：
 
 ```bash
-read -r DSV41_API_KEY < /run/dsv41-1017/api-key
+read -r DSV41_API_KEY < /run/dsv41-flash/api-key
 export DSV41_API_KEY
 export DSV41_VIDEO_4S="$(cat /root/1214work/bench/clip4s.b64)"
 export DSV41_VIDEO_30S="$(cat /root/1214work/bench/clip30s.b64)"
@@ -343,31 +343,31 @@ unset DSV41_API_KEY DSV41_VIDEO_4S DSV41_VIDEO_30S
 ### 6.1 启停与日志
 
 ```bash
-systemctl status dsv41-1017.service --no-pager
-systemctl restart dsv41-1017.service
-docker logs --tail 50 dsv41-1017-tf
+systemctl status dsv41-flash.service --no-pager
+systemctl restart dsv41-flash.service
+docker logs --tail 50 dsv41-flash-tf
 curl -s http://127.0.0.1:8888/health
 ```
 
-不要同时使用手工 `start-switchless.sh` 与 systemd 启动同一套容器；若遇到 NCCL `ncclGetUniqueId` 失败：先停服务、四台 `docker rm -f dsv41-1017-tf`，再单次 `systemctl start`。
+不要同时使用手工 `start-switchless.sh` 与 systemd 启动同一套容器；若遇到 NCCL `ncclGetUniqueId` 失败：先停服务、四台 `docker rm -f dsv41-flash-tf`，再单次 `systemctl start`。
 
 ### 6.2 开机自启（A）
 
-- head 的 `dsv41-1017.service` enabled；`ExecStartPre=gen-api-key.sh` 每次启动生成新的随机 key；
+- head 的 `dsv41-flash.service` enabled；`ExecStartPre=gen-api-key.sh` 每次启动生成新的随机 key；
 - `start.sh` 校验 prepared marker，匹配则跳过 prepare，启动 head 容器并通过 SSH 环网地址拉起三台 worker；
-- worker 无独立 `dsv41-1017.service`，容器 `restart=no`，由 head 服务驱动；四台 `docker.service` 与 `dsv41-fabric-routes.service` enabled；
+- worker 无独立 `dsv41-flash.service`，容器 `restart=no`，由 head 服务驱动；四台 `docker.service` 与 `dsv41-fabric-routes.service` enabled；
 - 若 head 早于 worker 启动，`Restart=on-failure` + `RestartSec=60` + `StartLimitIntervalSec=0` 会重试直到四台就绪；
-- 只重启单台 worker 时，head 已 active 的 oneshot 不会自动拉起它，需要手动 `systemctl restart dsv41-1017.service`；
-- API key 在 tmpfs `/run/dsv41-1017/api-key`，断电/重启会重新生成，客户端需重新读取。
+- 只重启单台 worker 时，head 已 active 的 oneshot 不会自动拉起它，需要手动 `systemctl restart dsv41-flash.service`；
+- API key 在 tmpfs `/run/dsv41-flash/api-key`，断电/重启会重新生成，客户端需重新读取。
 
 ### 6.3 A ↔ B 切换
 
-切换版本只需替换 `/root/dsv41-1017/scripts/local.sh`，然后：
+切换版本只需替换 `/root/dsv41-flash/scripts/local.sh`，然后：
 
 ```bash
-cd /root/dsv41-1017
+cd /root/dsv41-flash
 ./scripts/prepare.sh
-systemctl restart dsv41-1017.service
+systemctl restart dsv41-flash.service
 # 验证 health / models / smoke；重启后 key 会轮换
 ```
 
@@ -386,7 +386,7 @@ systemctl restart dsv41-1017.service
 3. **不要用 `prepB_worker.sh` 处理 A**：该脚本路径/目录名硬编码 B；
 4. **worker 缓存/目录冲突**：A 使用 `8108c1f4` 子目录和 `engram-8108c1f4`；B 使用 `1214nvfp` 和 `engram-1214nvfp`；不要混用；
 5. **chat_template**：`prepare.sh` 的 cp 会跟随 hub snapshot 软链接；保持 hub blob 与 checkpoint 模板的 inode 关系正确（同 B 文档 3.7 节）；
-6. **API key 401**：服务重启后 key 轮换，重新从 `/run/dsv41-1017/api-key` 读取，不要打印/提交 key；
+6. **API key 401**：服务重启后 key 轮换，重新从 `/run/dsv41-flash/api-key` 读取，不要打印/提交 key；
 7. **上下文 500 缝隙、多模态 400 边界**：与 B 相同的引擎/服务端限制，见 5.2 节。
 
 ### 7.2 验收清单（A）
@@ -399,6 +399,6 @@ systemctl restart dsv41-1017.service
 - [ ] 四台 A checkpoint 文件清单/字节数一致；
 - [ ] `local.sh` 使用 A 路径与 `MODEL_REVISION=8108c1f4...`；
 - [ ] `prepare.sh` 输出 `Done: all 4 Sparks are ready.`；
-- [ ] `dsv41-1017.service` enabled/active，`/health` ok，`/v1/models` 返回 `DeepSeek-V4.1-Flash-1214`，smoke `OK`；
+- [ ] `dsv41-flash.service` enabled/active，`/health` ok，`/v1/models` 返回 `DeepSeek-V4.1-Flash-1214`，smoke `OK`；
 - [ ] 基准、长上下文、多模态边界结果已记录；
 - [ ] 启动自启链路已核对。

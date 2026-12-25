@@ -1,0 +1,15 @@
+[Unit]
+Description=Daily read-only route-a recovery readiness gate
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+# Read-only gate: writes only state/readiness-status.json and journal.
+ExecStart=/root/route-a-1214/scripts/recovery-readiness.sh
+TimeoutStartSec=600
+# exit 0 PASS and exit 1 WARN (e.g. missing RTO baseline / address drift) are expected timer outcomes;
+# only exit 2 FAIL should mark the oneshot unit failed for visibility.
+SuccessExitStatus=0 1

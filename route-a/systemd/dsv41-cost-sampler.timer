@@ -1,0 +1,12 @@
+[Unit]
+Description=Sample route-a unit cost telemetry every 60 seconds
+
+[Timer]
+OnActiveSec=2min
+OnUnitActiveSec=60s
+AccuracySec=5s
+Persistent=true
+Unit=dsv41-cost-sampler.service
+
+[Install]
+WantedBy=timers.target

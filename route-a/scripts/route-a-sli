@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# route-a-sli: read-only query wrapper for the Route-A observer history.
+# 【无需回滚】read-only; only reads state/observer/*.jsonl.gz and never writes state or service files.
+#
+# Usage: route-a-sli --since 10m [--json]
+# Env overrides: ROUTE_A_BASE (default: parent of this scripts/ dir),
+#   ROUTE_A_STATE_DIR (default $ROUTE_A_BASE/state), ROUTE_A_OBSERVER_DIR,
+#   ROUTE_A_PYTHON (default python3), ROUTE_A_SLI_PY.
+set -euo pipefail
+
+SELF_PATH="${BASH_SOURCE[0]:-}"
+if [[ -n "$SELF_PATH" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "$SELF_PATH")" && pwd)"
+  DEFAULT_BASE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+else
+  # Executed via `bash -s` over SSH stdin: fall back to the deployed path.
+  DEFAULT_BASE_DIR="/root/route-a-1214"
+fi
+BASE_DIR="${ROUTE_A_BASE:-$DEFAULT_BASE_DIR}"
+PY="${ROUTE_A_SLI_PY:-$BASE_DIR/tools/route-a-sli.py}"
+PYTHON_BIN="${ROUTE_A_PYTHON:-python3}"
+export ROUTE_A_BASE="$BASE_DIR"
+
+if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+  printf 'route-a-sli FAIL python interpreter not found: %s\n' "$PYTHON_BIN"
+  exit 2
+fi
+if [[ ! -r "$PY" ]]; then
+  printf 'route-a-sli FAIL helper not readable: %s\n' "$PY"
+  exit 2
+fi
+
+exec "$PYTHON_BIN" "$PY" "$@"

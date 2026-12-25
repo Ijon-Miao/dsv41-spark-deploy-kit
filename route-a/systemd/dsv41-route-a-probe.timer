@@ -1,0 +1,13 @@
+[Unit]
+Description=Route-A external synthetic probe timer (rank3, every 60s)
+Documentation=file:///root/route-a-1214/README.md
+
+[Timer]
+OnActiveSec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Persistent=true
+Unit=dsv41-route-a-probe.service
+
+[Install]
+WantedBy=timers.target

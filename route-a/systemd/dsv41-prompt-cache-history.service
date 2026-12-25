@@ -1,0 +1,21 @@
+[Unit]
+Description=route-a prompt cache ROI history sampler (read-only service, appends own telemetry)
+Documentation=file:///root/route-a-1214/README.md
+After=dsv41-route-a.service local-fs.target
+ConditionPathExists=/root/route-a-1214/ops/dsv41-prompt-cache-history.sh
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+ExecStart=/root/route-a-1214/ops/dsv41-prompt-cache-history.sh --once
+TimeoutStartSec=30
+Nice=10
+StandardOutput=journal
+StandardError=journal
+# exit 0 PASS and exit 1 WARN (kv usage high, logs unavailable, no cache summary) are expected timer outcomes;
+# only exit 2 FAIL marks the oneshot unit failed.
+SuccessExitStatus=0 1
+
+[Install]
+WantedBy=multi-user.target

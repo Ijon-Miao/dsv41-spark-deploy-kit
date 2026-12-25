@@ -5,11 +5,11 @@
 # to rank 0 with --api-key-file and sends the key in its own readiness/smoke checks.
 set -euo pipefail
 umask 077
-install -d -m 0700 /run/dsv41-1017
-tmp=$(mktemp /run/dsv41-1017/.api-key.XXXXXX)
+install -d -m 0700 /run/dsv41-flash
+tmp=$(mktemp /run/dsv41-flash/.api-key.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
 head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 > "$tmp"
 chmod 0600 "$tmp"
-mv -f "$tmp" /run/dsv41-1017/api-key
+mv -f "$tmp" /run/dsv41-flash/api-key
 trap - EXIT
-printf 'dsv41-1017 API KEY: %s\n' "$(cat /run/dsv41-1017/api-key)"
+printf 'dsv41-flash API KEY: %s\n' "$(cat /run/dsv41-flash/api-key)"

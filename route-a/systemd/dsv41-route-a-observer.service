@@ -1,0 +1,22 @@
+[Unit]
+Description=Route-A SLI observer (rank0: 30s /health+/metrics sample, worker/kvcache probes, rank3 probe pull)
+Documentation=file:///root/route-a-1214/README.md
+After=network-online.target docker.service
+Wants=network-online.target
+# Read-only observer: never restarts or stops the service; writes only under state/observer and state/observer-status.json.
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/route-a-1214
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/root/route-a-1214/scripts/observer.sh --once
+TimeoutStartSec=25
+Nice=10
+IOSchedulingClass=idle
+# exit 0 PASS and exit 1 WARN are expected timer outcomes (WARN is baseline on rank0 local clock stratum 10);
+# exit 2 FAIL marks this oneshot unit failed for visibility in systemctl/journal.
+SuccessExitStatus=0 1
+
+[Install]
+WantedBy=multi-user.target

@@ -286,7 +286,7 @@ PY
 ### 3.4 Build the HF cache view
 
 ```bash
-cd /root/dsv41-1017
+cd /root/dsv41-flash
 ./tools/local-hf-cache.sh \
   /models/DeepSeek-V4.1-Flash-1017-NVFP4 \
   /models/hf \
@@ -305,11 +305,11 @@ mounts `/hf`.
 
 ```bash
 cd /root
-git clone https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold.git dsv41-1017
-cd dsv41-1017
+git clone https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold.git dsv41-flash
+cd dsv41-flash
 ```
 
-Offline cluster: copy `/root/dsv41-1017` from an existing node or a tarball.
+Offline cluster: copy `/root/dsv41-flash` from an existing node or a tarball.
 
 Pins used here:
 
@@ -348,7 +348,7 @@ vendor-cache/
 ```
 
 ```bash
-cd /root/dsv41-1017
+cd /root/dsv41-flash
 VENDOR_SRC=/path/to/vendor-cache ./tools/fetch-vendor.sh
 OFFLINE_BUILD=1 ./start-switchless.sh
 ```
@@ -363,7 +363,7 @@ existing image built on the same `pytorch:26.07-py3` base.
 ### 5.1 `scripts/local.sh`
 
 ```bash
-cd /root/dsv41-1017
+cd /root/dsv41-flash
 cp scripts/local.sh.example scripts/local.sh
 ```
 
@@ -408,7 +408,7 @@ Symptom if missing: `does not see every file it reads` during prepare.
 ### 5.3 First prepare
 
 ```bash
-cd /root/dsv41-1017
+cd /root/dsv41-flash
 DRY_RUN=1 ./start-switchless.sh   # prints the ring and every docker command, changes nothing
 ./start-switchless.sh             # first run prepares, then starts
 ```
@@ -431,7 +431,7 @@ Safe to re-run; completed steps are skipped.
 ## 6. First start and verification
 
 ```bash
-cd /root/dsv41-1017
+cd /root/dsv41-flash
 ./start-switchless.sh
 ```
 
@@ -449,7 +449,7 @@ Success looks like:
 ### 6.1 Health and models
 
 ```bash
-KEY=$(cat /run/dsv41-1017/api-key 2>/dev/null || true)
+KEY=$(cat /run/dsv41-flash/api-key 2>/dev/null || true)
 curl -s http://127.0.0.1:8888/health
 curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:8888/v1/models
 ```
@@ -511,7 +511,7 @@ With API-key auth enabled, `--metrics-open` keeps metrics readable without a key
 
 ### 7.1 Unit
 
-`systemd/dsv41-1017.service`:
+`systemd/dsv41-flash.service`:
 
 ```ini
 [Unit]
@@ -524,11 +524,11 @@ StartLimitIntervalSec=0
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-WorkingDirectory=/root/dsv41-1017
+WorkingDirectory=/root/dsv41-flash
 Environment=HOME=/root
 Environment=WAIT_TIMEOUT=3600
-ExecStart=/root/dsv41-1017/start-switchless.sh
-ExecStop=/root/dsv41-1017/stop.sh
+ExecStart=/root/dsv41-flash/start-switchless.sh
+ExecStop=/root/dsv41-flash/stop.sh
 TimeoutStartSec=0
 Restart=on-failure
 RestartSec=60
@@ -557,10 +557,10 @@ Without it the unit fails immediately with `HOME: unbound variable`.
 
 ```bash
 systemctl daemon-reload
-systemctl enable dsv41-1017.service
-systemctl start dsv41-1017.service
-systemctl is-enabled dsv41-1017.service
-systemctl is-active dsv41-1017.service
+systemctl enable dsv41-flash.service
+systemctl start dsv41-flash.service
+systemctl is-enabled dsv41-flash.service
+systemctl is-active dsv41-flash.service
 ```
 
 Test a real cold start: `systemctl stop`, then `systemctl start`. On this class of hardware
@@ -572,7 +572,7 @@ the unit starts ~27 s after boot and the API is ready ~58 s later.
 - Clients keep using `http://<HEAD_LAN_IP>:8888/v1`.
 - NCCL's bootstrap is selected by interface name (e.g. `wlan0`), not address. If Wi-Fi is
   absent entirely, NCCL bootstrap fails.
-- Shutdown: `systemctl stop dsv41-1017` first (the head must reach workers), then power off.
+- Shutdown: `systemctl stop dsv41-flash` first (the head must reach workers), then power off.
 - Boot: workers first, or all at once; the unit waits up to `WAIT_TIMEOUT`.
 
 ---
@@ -609,14 +609,14 @@ From `zig/src/server/auth.zig`:
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-install -d -m 0700 /run/dsv41-1017
-tmp=$(mktemp /run/dsv41-1017/.api-key.XXXXXX)
+install -d -m 0700 /run/dsv41-flash
+tmp=$(mktemp /run/dsv41-flash/.api-key.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
 head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 > "$tmp"
 chmod 0600 "$tmp"
-mv -f "$tmp" /run/dsv41-1017/api-key
+mv -f "$tmp" /run/dsv41-flash/api-key
 trap - EXIT
-printf 'dsv41-1017 API KEY: %s\n' "$(cat /run/dsv41-1017/api-key)"
+printf 'dsv41-flash API KEY: %s\n' "$(cat /run/dsv41-flash/api-key)"
 ```
 
 32 random bytes → SHA-256 → 64 lowercase hex, on tmpfs, `0600`, gone at power-off.
@@ -627,8 +627,8 @@ Every start creates a new key.
 Insert after the `URL=` line:
 
 ```bash
-API_KEY_FILE=/run/dsv41-1017/api-key
-if [[ ! -r "$API_KEY_FILE" ]]; then /root/dsv41-1017/scripts/gen-api-key.sh >/dev/null; fi
+API_KEY_FILE=/run/dsv41-flash/api-key
+if [[ ! -r "$API_KEY_FILE" ]]; then /root/dsv41-flash/scripts/gen-api-key.sh >/dev/null; fi
 SERVICE_KEY=$(cat "$API_KEY_FILE")
 api_curl() { curl -H "Authorization: Bearer $SERVICE_KEY" "$@"; }
 ```
@@ -644,7 +644,7 @@ SERVE+=(--api-key-file "$API_KEY_FILE" --metrics-open)
 2. mount the **directory** (not a single file) into rank 0:
 
 ```bash
-here+=(-v /run/dsv41-1017:/run/dsv41-1017:ro)
+here+=(-v /run/dsv41-flash:/run/dsv41-flash:ro)
 ```
 
 A single-file bind sees the old inode after an atomic `mv`, so hot reload would break.
@@ -667,20 +667,20 @@ if smoke=$(api_curl -s --max-time 300 ...
 
 ```ini
 [Service]
-ExecStartPre=/root/dsv41-1017/scripts/gen-api-key.sh
-ExecStartPost=/bin/sh -c 'echo; echo "dsv41-1017 API KEY: $(cat /run/dsv41-1017/api-key)"'
+ExecStartPre=/root/dsv41-flash/scripts/gen-api-key.sh
+ExecStartPost=/bin/sh -c 'echo; echo "dsv41-flash API KEY: $(cat /run/dsv41-flash/api-key)"'
 ```
 
 `ExecStartPost` prints the key just before systemd's `Finished`, so
-`systemctl status dsv41-1017.service` shows it in the default 10-line tail.
+`systemctl status dsv41-flash.service` shows it in the default 10-line tail.
 
 ### 8.5 Verify
 
 ```bash
-systemctl status dsv41-1017.service | grep 'API KEY'
-stat -c '%a %U:%G %s' /run/dsv41-1017/api-key
+systemctl status dsv41-flash.service | grep 'API KEY'
+stat -c '%a %U:%G %s' /run/dsv41-flash/api-key
 
-K=$(cat /run/dsv41-1017/api-key)
+K=$(cat /run/dsv41-flash/api-key)
 curl -s -o /dev/null -w 'health       %{http_code}\n' http://127.0.0.1:8888/health
 curl -s -o /dev/null -w 'models none  %{http_code}\n' http://127.0.0.1:8888/v1/models
 curl -s -o /dev/null -w 'models key   %{http_code}\n' -H "Authorization: Bearer $K" http://127.0.0.1:8888/v1/models
@@ -692,7 +692,7 @@ Expected: health `200`, models without key `401`, models with key `200`, metrics
 ### 8.6 Clients
 
 ```bash
-KEY=$(cat /run/dsv41-1017/api-key)
+KEY=$(cat /run/dsv41-flash/api-key)
 curl -s http://<HEAD_LAN_IP>:8888/v1/chat/completions \
   -H "Authorization: Bearer $KEY" \
   -H 'Content-Type: application/json' \
@@ -732,12 +732,12 @@ This is a NCCL initialization failure, not an auth failure. `Restart=on-failure`
 without `ExecStop`, so stale containers can block the retry. Recover cleanly:
 
 ```bash
-systemctl stop dsv41-1017.service
+systemctl stop dsv41-flash.service
 for h in 192.0.2.2 203.0.113.1 198.18.0.1; do
-  ssh root@$h 'docker rm -f dsv41-1017-tf'
+  ssh root@$h 'docker rm -f dsv41-flash-tf'
 done
-docker rm -f dsv41-1017-tf
-systemctl start dsv41-1017.service
+docker rm -f dsv41-flash-tf
+systemctl start dsv41-flash.service
 ```
 
 Check for stale containers before any planned restart.
@@ -747,15 +747,15 @@ Check for stale containers before any planned restart.
 ## 9. Operations
 
 ```bash
-systemctl start dsv41-1017.service
-systemctl stop dsv41-1017.service
-systemctl restart dsv41-1017.service
+systemctl start dsv41-flash.service
+systemctl stop dsv41-flash.service
+systemctl restart dsv41-flash.service
 ```
 
 Manual/debug entry points:
 
 ```bash
-cd /root/dsv41-1017
+cd /root/dsv41-flash
 ./start-switchless.sh
 ./start-switchless.sh restart
 ./stop.sh
@@ -764,13 +764,13 @@ cd /root/dsv41-1017
 Logs/health:
 
 ```bash
-docker logs -f dsv41-1017-tf
-ssh root@192.0.2.2 'docker logs -f dsv41-1017-tf'
-journalctl -u dsv41-1017.service -n 100 --no-pager
+docker logs -f dsv41-flash-tf
+ssh root@192.0.2.2 'docker logs -f dsv41-flash-tf'
+journalctl -u dsv41-flash.service -n 100 --no-pager
 curl -s http://127.0.0.1:8888/health | python3 -m json.tool
 ```
 
-Upgrade: replace `/root/dsv41-1017` (keep `scripts/local.sh` and local patches), rebuild or
+Upgrade: replace `/root/dsv41-flash` (keep `scripts/local.sh` and local patches), rebuild or
 import the new image, then restart. Keep the previous image tag for rollback.
 
 ---
@@ -843,7 +843,7 @@ about 183 vision tokens.
 | worker says `error: PeerDown` | rank 0 already exited | read rank 0's `docker logs` first |
 | `--api-key-file` rejected | not a regular file or too permissive | regular file, `chmod 600` |
 | `systemctl status` has no key | later output pushed it out of the tail | use `ExecStartPost`; or `journalctl -u` |
-| client 401 after restart | key rotates every start | re-read `/run/dsv41-1017/api-key` |
+| client 401 after restart | key rotates every start | re-read `/run/dsv41-flash/api-key` |
 | `content` empty | thinking consumed a small `max_tokens` | disable thinking or raise the budget |
 | client sees HTTP 200 but errors | over-limit error is inside the SSE body | parse `data: {"error": ...}` |
 | `c1/c2/c4` confusion | they are concurrency levels | the only model id is `DeepSeek-V4.1-Flash-1017` |
@@ -860,13 +860,13 @@ about 183 vision tokens.
 - [ ] head → worker `ssh -o BatchMode=yes` works
 - [ ] Four complete 400 GB checkpoints (48 shards)
 - [ ] Four machines run the same image tag
-- [ ] `systemctl is-enabled dsv41-1017` = enabled; `is-active` = active
-- [ ] Four `dsv41-1017-tf` containers Up
+- [ ] `systemctl is-enabled dsv41-flash` = enabled; `is-active` = active
+- [ ] Four `dsv41-flash-tf` containers Up
 - [ ] `/v1/models` with key `200`, without key `401`
 - [ ] Short chat returns `391`
 - [ ] Red image returns `Red`
 - [ ] `/metrics` without key `200`
-- [ ] `systemctl status` shows `dsv41-1017 API KEY: <64hex>`
+- [ ] `systemctl status` shows `dsv41-flash API KEY: <64hex>`
 - [ ] Cold start rotates the key and becomes ready within one minute
 - [ ] `systemctl --failed` is empty
 
@@ -876,19 +876,19 @@ about 183 vision tokens.
 
 | Path | Purpose |
 |---|---|
-| `/root/dsv41-1017/start-switchless.sh` | ring entry point |
-| `/root/dsv41-1017/start.sh` | five-stage launcher |
-| `/root/dsv41-1017/stop.sh` | stop all four containers |
+| `/root/dsv41-flash/start-switchless.sh` | ring entry point |
+| `/root/dsv41-flash/start.sh` | five-stage launcher |
+| `/root/dsv41-flash/stop.sh` | stop all four containers |
 | `scripts/config.sh` | defaults (context, pool, port, …) |
 | `scripts/local.sh` | site-specific addresses/paths |
 | `scripts/nodes.sh` | ring discovery, image push, local sync |
 | `scripts/prepare.sh` | eight preparation stages |
 | `scripts/gen-api-key.sh` | per-start key generator |
-| `systemd/dsv41-1017.service` | autostart unit |
+| `systemd/dsv41-flash.service` | autostart unit |
 | `systemd/10-ring.conf` | `HOME` + ring addresses |
 | `systemd/20-api-key.conf` | key generation/printing |
 | `/usr/local/sbin/dsv41-fabric-routes.sh` | cross-hop routes |
-| `/run/dsv41-1017/api-key` | current key (tmpfs, 0600) |
+| `/run/dsv41-flash/api-key` | current key (tmpfs, 0600) |
 | `/models/hf` | HF cache view |
 | `/models/DeepSeek-V4.1-Flash-1017-NVFP4` | checkpoint |
 
@@ -896,28 +896,28 @@ about 183 vision tokens.
 
 ```bash
 # status
-systemctl status dsv41-1017.service
-docker ps --filter name=dsv41-1017-tf
+systemctl status dsv41-flash.service
+docker ps --filter name=dsv41-flash-tf
 
 # key
-systemctl status dsv41-1017.service | grep 'API KEY'
-cat /run/dsv41-1017/api-key
+systemctl status dsv41-flash.service | grep 'API KEY'
+cat /run/dsv41-flash/api-key
 
 # logs
-docker logs -f dsv41-1017-tf
-journalctl -u dsv41-1017.service -n 100 --no-pager
+docker logs -f dsv41-flash-tf
+journalctl -u dsv41-flash.service -n 100 --no-pager
 
 # health/metrics
 curl -s http://127.0.0.1:8888/health | python3 -m json.tool
 curl -s http://127.0.0.1:8888/metrics | grep '^tensorfold:' | head
 
 # clean restart
-systemctl stop dsv41-1017.service
+systemctl stop dsv41-flash.service
 for h in 192.0.2.2 203.0.113.1 198.18.0.1; do
-  ssh root@$h 'docker rm -f dsv41-1017-tf'
+  ssh root@$h 'docker rm -f dsv41-flash-tf'
 done
-docker rm -f dsv41-1017-tf
-systemctl start dsv41-1017.service
+docker rm -f dsv41-flash-tf
+systemctl start dsv41-flash.service
 ```
 
 ## Appendix C: references
